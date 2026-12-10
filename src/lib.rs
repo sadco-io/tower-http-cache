@@ -40,6 +40,7 @@
 
 #[cfg(feature = "admin-api")]
 pub mod admin;
+pub mod admission;
 pub mod backend;
 pub mod chunks;
 #[cfg(feature = "serde")]
@@ -59,9 +60,11 @@ pub mod tags;
 /// and is not part of the public API.
 mod time_fmt;
 mod vary;
+pub mod version;
 
+pub use admission::{CacheEligible, CacheIneligible};
 pub use chunks::{ChunkCache, ChunkCacheStats, ChunkMetadata, ChunkedEntry};
-pub use key::{BypassCache, BypassReason, CacheDecision, KeyPolicy};
+pub use key::{BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey};
 pub use layer::{CacheLayer, CacheLayerBuilder, KeyExtractor};
 #[cfg(feature = "serde")]
 pub use logging::CacheEvent;
@@ -71,6 +74,10 @@ pub use range::{RangeHandling, RangeRequest};
 pub use request_id::RequestId;
 pub use streaming::{StreamingDecision, StreamingPolicy};
 pub use tags::{TagIndex, TagPolicy};
+pub use version::{
+    AdvanceBatch, AdvanceOutcome, AdvanceReport, Epoch, GroupId, LocalVersionProvider, Revision,
+    RotateOutcome, ScopeId, VersionError, VersionProvider, VersionRead, VersionSnapshot,
+};
 
 #[cfg(feature = "admin-api")]
 pub use admin::{AdminConfig, AdminError, AdminState};

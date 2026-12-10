@@ -180,3 +180,18 @@ async fn shared_decisions_keep_the_cookie_bypass() {
         "default CookiePolicy::Bypass still applies to shared decisions"
     );
 }
+
+#[tokio::test]
+async fn shared_keys_cannot_address_scoped_entries() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let backend = InMemoryBackend::new(64);
+    let layer = CacheLayer::builder(backend.clone())
+        .ttl(Duration::from_secs(60))
+        .key_policy(|_: &Parts| CacheDecision::shared(format!("thc:scoped:{}", "0".repeat(64))))
+        .build();
+    let mut svc = layer.layer(counting_origin(calls.clone()));
+
+    body_of(&mut svc, get("/items", None)).await;
+    body_of(&mut svc, get("/items", None)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
