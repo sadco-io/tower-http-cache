@@ -118,6 +118,10 @@ name = "vary_star_anonymous"
 required-features = ["in-memory"]
 
 [[test]]
+name = "vary_secondary_keys"
+required-features = ["in-memory"]
+
+[[test]]
 name = "redis_example"
 required-features = ["redis-backend"]
 

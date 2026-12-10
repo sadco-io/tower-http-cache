@@ -410,6 +410,9 @@ pub(crate) fn is_non_cacheable_header(
             | "transfer-encoding"
             | "upgrade"
     ) || connection_tokens.contains(lower_name)
+        // Crate-internal pseudo-headers (e.g. the `Vary` secondary-key digest)
+        // are stored with entries but are never valid response fields.
+        || lower_name.starts_with(':')
 }
 
 #[cfg(test)]
