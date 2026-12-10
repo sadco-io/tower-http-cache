@@ -18,6 +18,7 @@ pub use crate::backend::{CacheBackend, CacheEntry};
 pub use crate::chunks::{ChunkCache, ChunkCacheStats, ChunkMetadata, ChunkedEntry};
 #[cfg(feature = "serde")]
 pub use crate::codec::{CacheCodec, PostcardCodec};
+pub use crate::key::{BypassCache, BypassReason, CacheDecision, KeyPolicy};
 pub use crate::layer::{CacheLayer, CacheLayerBuilder, KeyExtractor};
 #[cfg(feature = "serde")]
 pub use crate::logging::CacheEvent;

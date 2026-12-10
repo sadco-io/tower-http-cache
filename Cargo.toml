@@ -122,6 +122,10 @@ name = "vary_secondary_keys"
 required-features = ["in-memory"]
 
 [[test]]
+name = "key_policy"
+required-features = ["in-memory"]
+
+[[test]]
 name = "redis_example"
 required-features = ["redis-backend"]
 
