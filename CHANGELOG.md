@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-10
+
+### Security
+
+- Raise the minimum `serde_json` to `1.0.157`, so the `serde` feature (and every feature that enables it: `redis-backend`, `admin-api`) can no longer resolve a `serde_json` affected by RUSTSEC-2026-0649 (deserializing `RawValue` from a `Map` skips JSON validation) or RUSTSEC-2026-0650 (parsing a `Value` from untrusted input can overflow the stack).
+- `redis-backend` users: `url` 2.5.8 and earlier are affected by RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs). `url` reaches this crate only through `redis`, so this release cannot raise its minimum. Run `cargo update -p url --recursive` in your own lockfile to move to `url` 2.5.9 or later.
+
+### Changed
+
+- Raise the minimum `serde` to `1.0.230`, because `serde` 1.0.229 was yanked.
+- The tracked `Cargo.lock` now resolves `serde_json` 1.0.157, `url` 2.5.9, `form_urlencoded` 1.2.3, `pin-project-lite` 0.2.19 (0.2.17 was yanked) and `serde`/`serde_core`/`serde_derive` 1.0.230. Library consumers resolve their own versions, so this affects this repository's CI and tooling only.
+
+There are no API changes, and the MSRV is unchanged (1.85, or 1.88 with `redis-backend`).
+
 ## [0.8.0] - 2026-11-19
 
 ### Security
@@ -952,7 +966,8 @@ All v0.3.0 features are opt-in and backward compatible:
 - Benchmark suite with Criterion
 - Examples for Axum and Redis integration
 
-[Unreleased]: https://github.com/sadco-io/tower-http-cache/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/sadco-io/tower-http-cache/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/sadco-io/tower-http-cache/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/sadco-io/tower-http-cache/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/sadco-io/tower-http-cache/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/sadco-io/tower-http-cache/compare/v0.6.0...v0.6.1

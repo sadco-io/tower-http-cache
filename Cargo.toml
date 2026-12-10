@@ -1,6 +1,6 @@
 [package]
 name = "tower-http-cache"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 # 1.85 covers the default feature set and everything except `redis-backend`,
 # which requires 1.88 -- `redis` 1.8 declares `rust-version = "1.88"`. Both
@@ -38,8 +38,8 @@ tokio = { version = "1.53.3", features = ["sync", "rt", "time", "macros"] }
 # Optional: only the JSON-shaped surfaces need these -- the codec (backend
 # serialization), `CacheEvent` (structured JSON logging) and the admin API.
 # The core in-memory cache path does not.
-serde = { version = "1.0.229", features = ["derive"], optional = true }
-serde_json = { version = "1.0.154", optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "1.0.157", optional = true }
 moka = { version = "0.12.16", optional = true, features = ["future"] }
 redis = { version = "1.8.2", features = ["aio", "tokio-comp", "connection-manager"], optional = true }
 metrics = { version = "0.24.6", optional = true }
