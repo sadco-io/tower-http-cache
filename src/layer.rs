@@ -21,10 +21,12 @@ use metrics::{counter, histogram};
 
 #[cfg(feature = "admin-api")]
 use crate::admin::stats::GlobalStats;
+use crate::admission::{RequireEligible, ResponseAdmission};
 #[cfg(feature = "in-memory")]
 use crate::backend::memory::InMemoryBackend;
 use crate::backend::{CacheBackend, CacheEntry, CacheRead};
 use crate::chunks::{ChunkCache, ChunkMetadata, ChunkedEntry};
+use crate::error::BuildError;
 use crate::key::{BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey};
 #[cfg(feature = "serde")]
 use crate::logging::{CacheEvent, CacheEventType, MLLoggingConfig};
@@ -138,6 +140,7 @@ const DEFAULT_VERSION_TIMEOUT: Duration = Duration::from_millis(500);
 /// Scoped-mode configuration shared by a layer and its services.
 struct ScopedRuntime {
     provider: Arc<dyn DynVersionProvider>,
+    admission: Arc<dyn ResponseAdmission>,
     namespace: String,
     timeout: Duration,
 }
@@ -248,6 +251,7 @@ pub struct CacheLayerBuilder<B> {
     key_policy: Arc<dyn KeyPolicy>,
     auto_refresh_config: Option<AutoRefreshConfig>,
     version_provider: Option<Arc<dyn DynVersionProvider>>,
+    response_admission: Option<Arc<dyn ResponseAdmission>>,
     scoped_namespace: String,
     version_timeout: Duration,
     #[cfg(feature = "admin-api")]
@@ -265,6 +269,7 @@ where
             key_policy: Arc::new(KeyExtractor::default()),
             auto_refresh_config: None,
             version_provider: None,
+            response_admission: None,
             scoped_namespace: String::new(),
             version_timeout: DEFAULT_VERSION_TIMEOUT,
             #[cfg(feature = "admin-api")]
@@ -398,6 +403,37 @@ where
         self
     }
 
+    /// Replaces the eligibility rule of scoped admission (default:
+    /// [`RequireEligible`]). The fixed
+    /// rules in [`crate::admission`] still apply. Only meaningful together
+    /// with [`scoped`](Self::scoped).
+    pub fn response_admission(mut self, admission: impl ResponseAdmission) -> Self {
+        self.response_admission = Some(Arc::new(admission));
+        self
+    }
+
+    /// Like [`build`](Self::build), but rejects configurations that cannot
+    /// work as written instead of accepting them:
+    ///
+    /// - scoped caching with auto-refresh: refresh re-fetches entries
+    ///   outside any request, so it cannot read the versions a scoped entry
+    ///   depends on, and `build` leaves scoped entries unrefreshed;
+    /// - a [`response_admission`](Self::response_admission) without a
+    ///   version provider, which `build` ignores.
+    pub fn try_build(self) -> Result<CacheLayer<B>, BuildError> {
+        let auto_refresh = self
+            .auto_refresh_config
+            .as_ref()
+            .is_some_and(|config| config.enabled);
+        match (self.version_provider.is_some(), auto_refresh) {
+            (true, true) => Err(BuildError::ScopedWithAutoRefresh),
+            (false, _) if self.response_admission.is_some() => {
+                Err(BuildError::AdmissionWithoutVersionProvider)
+            }
+            _ => Ok(self.build()),
+        }
+    }
+
     /// Enables auto-refresh functionality with the provided configuration.
     ///
     /// When enabled, frequently accessed cache entries will be proactively
@@ -421,6 +457,17 @@ where
     }
 
     pub fn build(self) -> CacheLayer<B> {
+        #[cfg(feature = "tracing")]
+        if self.version_provider.is_some()
+            && self
+                .auto_refresh_config
+                .as_ref()
+                .is_some_and(|config| config.enabled)
+        {
+            tracing::warn!(
+                "auto-refresh does not apply to scoped requests; use try_build to reject this configuration"
+            );
+        }
         let refresh_before = self.policy.refresh_before();
         let refresh_manager = self
             .auto_refresh_config
@@ -450,9 +497,11 @@ where
             None
         };
 
+        let response_admission = self.response_admission;
         let scoped = self.version_provider.map(|provider| {
             Arc::new(ScopedRuntime {
                 provider,
+                admission: response_admission.unwrap_or_else(|| Arc::new(RequireEligible)),
                 namespace: self.scoped_namespace,
                 timeout: self.version_timeout,
             })
@@ -1034,8 +1083,14 @@ struct Pipeline<B> {
     scoped_request: bool,
     /// Set by the decide stage, resolved into `key` by the version read.
     pending_scoped: Option<ScopedKey>,
-    /// The versions a scoped key was derived from; checked before storing.
-    snapshot: Option<VersionSnapshot>,
+    /// The scoped key and the versions its storage key was derived from;
+    /// checked before storing.
+    fill: Option<ScopedFill>,
+}
+
+struct ScopedFill {
+    key: ScopedKey,
+    snapshot: VersionSnapshot,
 }
 
 /// Where a hit was served from; selects the metric and stats it records.
@@ -1144,7 +1199,7 @@ where
             scoped: service.scoped.clone(),
             scoped_request,
             pending_scoped,
-            snapshot: None,
+            fill: None,
         }
     }
 
@@ -1165,7 +1220,7 @@ where
         tracing::debug!(method = %self.method, uri = %self.uri_for_log(), "cache_call");
 
         if let Some(scoped_key) = self.pending_scoped.take() {
-            if let Err(reason) = self.resolve_scoped(&scoped_key).await {
+            if let Err(reason) = self.resolve_scoped(scoped_key).await {
                 #[cfg(feature = "metrics")]
                 counter!("tower_http_cache.scoped.bypass", "reason" => reason.as_str())
                     .increment(1);
@@ -1200,7 +1255,7 @@ where
     /// Version stage of a scoped request: reads the versions of its group and
     /// scopes and derives the storage key from them. Any failure bypasses
     /// the cache for this request.
-    async fn resolve_scoped(&mut self, key: &ScopedKey) -> Result<(), BypassReason> {
+    async fn resolve_scoped(&mut self, key: ScopedKey) -> Result<(), BypassReason> {
         let Some(runtime) = self.scoped.clone() else {
             return Err(BypassReason::NO_VERSION_PROVIDER);
         };
@@ -1215,11 +1270,11 @@ where
             Ok(Ok(VersionRead::Unverified(_))) => return Err(BypassReason::VERSION_UNVERIFIED),
             Ok(Ok(VersionRead::Current(snapshot))) => snapshot,
         };
-        if !snapshot.covers(key) {
+        if !snapshot.covers(&key) {
             return Err(BypassReason::VERSION_ERROR);
         }
-        self.key = Some(scoped_storage_key(&runtime.namespace, key, &snapshot));
-        self.snapshot = Some(snapshot);
+        self.key = Some(scoped_storage_key(&runtime.namespace, &key, &snapshot));
+        self.fill = Some(ScopedFill { key, snapshot });
         Ok(())
     }
 
@@ -1277,7 +1332,7 @@ where
 
                         #[cfg(feature = "tracing")]
                         tracing::debug!(
-                            key = %key,
+                            key = key_for_log(key),
                             start = normalized.start,
                             end = end,
                             "chunk_cache_hit"
@@ -1596,16 +1651,18 @@ where
         cache_bytes: &Bytes,
         streaming: bool,
     ) -> Option<Duration> {
-        // Only a resolved scoped request has a snapshot (and a key).
-        if let Some(snapshot) = self.snapshot.take() {
+        // Only a resolved scoped request has a fill (and a key).
+        if let (Some(fill), Some(runtime)) = (self.fill.take(), self.scoped.clone()) {
             return match crate::admission::admit_scoped(
                 parts,
+                &fill.key,
+                runtime.admission.as_ref(),
                 &self.policy,
                 cache_bytes.len(),
                 streaming,
                 self.is_head,
             ) {
-                Ok(ttl) => self.fill_is_current(&snapshot).await.then_some(ttl),
+                Ok(ttl) => self.fill_is_current(&fill.snapshot).await.then_some(ttl),
                 Err(reason) => {
                     #[cfg(feature = "metrics")]
                     {
@@ -1871,6 +1928,16 @@ enum HitState {
     Expired,
 }
 
+/// A cache key as logs may show it: scoped keys are cut to the first eight
+/// characters of their digest.
+#[cfg(feature = "tracing")]
+fn key_for_log(key: &str) -> &str {
+    match key.strip_prefix(SCOPED_KEY_PREFIX) {
+        Some(digest) => &key[..SCOPED_KEY_PREFIX.len() + digest.len().min(8)],
+        None => key,
+    }
+}
+
 pub(crate) fn cache_control_disallows(headers: &HeaderMap) -> bool {
     headers
         .get_all(CACHE_CONTROL)
@@ -1979,7 +2046,7 @@ fn populate_chunk_cache(
 
     #[cfg(feature = "tracing")]
     tracing::debug!(
-        key = %key,
+        key = key_for_log(key),
         size = cache_bytes.len(),
         chunk_size = streaming_policy.chunk_size,
         "populating_chunk_cache"
@@ -2030,7 +2097,11 @@ fn populate_chunk_cache(
     counter!("tower_http_cache.chunk_cache_stored").increment(1);
 
     #[cfg(feature = "tracing")]
-    tracing::debug!(key = %key, chunks = chunk_count, "chunk_cache_populated");
+    tracing::debug!(
+        key = key_for_log(key),
+        chunks = chunk_count,
+        "chunk_cache_populated"
+    );
     let _ = chunk_count;
 }
 

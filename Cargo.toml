@@ -130,6 +130,14 @@ name = "scoped_versions"
 required-features = ["in-memory"]
 
 [[test]]
+name = "scoped_stack"
+required-features = ["in-memory"]
+
+[[test]]
+name = "scoped_redaction"
+required-features = ["in-memory", "tracing"]
+
+[[test]]
 name = "redis_example"
 required-features = ["redis-backend"]
 
@@ -145,6 +153,10 @@ required-features = ["in-memory", "admin-api"]
 
 [[example]]
 name = "chunk_cache_demo"
+required-features = ["in-memory"]
+
+[[example]]
+name = "axum_scoped"
 required-features = ["in-memory"]
 
 [[example]]

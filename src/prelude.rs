@@ -9,7 +9,7 @@
 //!     .build();
 //! ```
 
-pub use crate::admission::{CacheEligible, CacheIneligible};
+pub use crate::admission::{Admission, CacheEligible, CacheIneligible, ResponseAdmission};
 #[cfg(feature = "in-memory")]
 pub use crate::backend::memory::InMemoryBackend;
 pub use crate::backend::multi_tier::MultiTierBackend;
@@ -20,7 +20,8 @@ pub use crate::chunks::{ChunkCache, ChunkCacheStats, ChunkMetadata, ChunkedEntry
 #[cfg(feature = "serde")]
 pub use crate::codec::{CacheCodec, PostcardCodec};
 pub use crate::key::{
-    BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey,
+    BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey, ScopedRequest,
+    from_extension,
 };
 pub use crate::layer::{CacheLayer, CacheLayerBuilder, KeyExtractor};
 #[cfg(feature = "serde")]

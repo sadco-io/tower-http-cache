@@ -62,9 +62,15 @@ mod time_fmt;
 mod vary;
 pub mod version;
 
-pub use admission::{CacheEligible, CacheIneligible};
+pub use admission::{
+    Admission, CacheEligible, CacheIneligible, RequireEligible, ResponseAdmission,
+};
 pub use chunks::{ChunkCache, ChunkCacheStats, ChunkMetadata, ChunkedEntry};
-pub use key::{BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey};
+pub use error::BuildError;
+pub use key::{
+    BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey, ScopedRequest,
+    from_extension,
+};
 pub use layer::{CacheLayer, CacheLayerBuilder, KeyExtractor};
 #[cfg(feature = "serde")]
 pub use logging::CacheEvent;

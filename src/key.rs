@@ -9,6 +9,25 @@
 //! reads the method and URI, and stays the default. Closures of the form
 //! `Fn(&Parts) -> CacheDecision` are policies too.
 //!
+//! # Layer order for scoped caching
+//!
+//! A scoped key policy reads what authentication put on the request, and a
+//! hit never reaches the handler. From the outside in, the stack must be:
+//!
+//! 1. authentication, which verifies the caller and inserts the extension the
+//!    key policy reads;
+//! 2. per-route authorization, **as a layer**: an extractor or a check inside
+//!    the handler is skipped on every hit;
+//! 3. any layer that adapts responses for clients (outward headers, masking
+//!    for one caller), so hits and misses get the same treatment;
+//! 4. the [`CacheLayer`](crate::CacheLayer);
+//! 5. the handler, which marks responses that may be shared with
+//!    [`CacheEligible`](crate::admission::CacheEligible).
+//!
+//! With [`from_extension`], a cache layer placed before authentication finds
+//! no extension and bypasses, so a misordered stack stops caching instead of
+//! sharing responses. `examples/axum_scoped.rs` shows the full stack.
+//!
 //! # Trust
 //!
 //! Request extensions can only be set by code running in the same process,
@@ -16,6 +35,8 @@
 //! by authentication or authorization middleware. Headers, by contrast, are
 //! whatever the client sent: a policy must never derive who may share a
 //! cached response from a raw cookie, bearer token or identity header.
+
+use std::marker::PhantomData;
 
 use http::request::Parts;
 
@@ -42,6 +63,78 @@ where
 {
     fn decide(&self, request: &Parts) -> CacheDecision {
         self(request)
+    }
+}
+
+/// A request extension, set by authentication middleware, that knows the
+/// cache decision for the requests it is attached to.
+///
+/// Use it with [`from_extension`], the recommended way to build a scoped key
+/// policy: the identity it keys by is whatever the authentication layer
+/// verified, never a raw header.
+pub trait ScopedRequest: Send + Sync + 'static {
+    /// The cache decision for `request`, which carries this extension.
+    fn cache_decision(&self, request: &Parts) -> CacheDecision;
+}
+
+/// A [`KeyPolicy`] that delegates to the [`ScopedRequest`] extension `T`.
+///
+/// Requests without the extension bypass the cache with
+/// [`BypassReason::MISSING_CONTEXT`], so a stack where the cache layer runs
+/// before authentication degrades to no caching instead of sharing
+/// responses.
+///
+/// ```
+/// use http::request::Parts;
+/// use tower_http_cache::key::{CacheDecision, ScopedKey, ScopedRequest, from_extension};
+///
+/// #[derive(Clone)]
+/// struct Caller {
+///     tenant: String,
+///     permission_set: String,
+/// }
+///
+/// impl ScopedRequest for Caller {
+///     fn cache_decision(&self, request: &Parts) -> CacheDecision {
+///         let path = request.uri.path();
+///         CacheDecision::scoped(
+///             ScopedKey::new(self.tenant.as_str(), format!("{path}|{}", self.permission_set))
+///                 .scope(format!("record:{path}"))
+///                 .scope(format!("permissions:{}", self.permission_set)),
+///         )
+///     }
+/// }
+///
+/// let policy = from_extension::<Caller>();
+/// # let _ = policy;
+/// ```
+pub fn from_extension<T: ScopedRequest>() -> FromExtension<T> {
+    FromExtension(PhantomData)
+}
+
+/// The [`KeyPolicy`] returned by [`from_extension`].
+pub struct FromExtension<T>(PhantomData<fn() -> T>);
+
+impl<T> Clone for FromExtension<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for FromExtension<T> {}
+
+impl<T> std::fmt::Debug for FromExtension<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FromExtension")
+    }
+}
+
+impl<T: ScopedRequest> KeyPolicy for FromExtension<T> {
+    fn decide(&self, request: &Parts) -> CacheDecision {
+        match request.extensions.get::<T>() {
+            Some(context) => context.cache_decision(request),
+            None => CacheDecision::bypass(BypassReason::MISSING_CONTEXT),
+        }
     }
 }
 
