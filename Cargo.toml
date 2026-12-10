@@ -126,6 +126,10 @@ name = "key_policy"
 required-features = ["in-memory"]
 
 [[test]]
+name = "scoped_versions"
+required-features = ["in-memory"]
+
+[[test]]
 name = "redis_example"
 required-features = ["redis-backend"]
 

@@ -25,7 +25,7 @@ use crate::admin::stats::GlobalStats;
 use crate::backend::memory::InMemoryBackend;
 use crate::backend::{CacheBackend, CacheEntry, CacheRead};
 use crate::chunks::{ChunkCache, ChunkMetadata, ChunkedEntry};
-use crate::key::{BypassCache, CacheDecision, KeyPolicy};
+use crate::key::{BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey};
 #[cfg(feature = "serde")]
 use crate::logging::{CacheEvent, CacheEventType, MLLoggingConfig};
 #[cfg(feature = "compression")]
@@ -38,6 +38,10 @@ use crate::request_id::RequestId;
 #[cfg(feature = "tracing")]
 use crate::streaming::extract_size_info;
 use crate::streaming::{StreamingDecision, should_stream};
+use crate::version::{
+    DynVersionProvider, SCOPED_KEY_PREFIX, VersionProvider, VersionRead, VersionSnapshot,
+    scoped_storage_key,
+};
 
 pub type BoxError = Box<dyn StdError + Send + Sync>;
 
@@ -123,8 +127,19 @@ pub struct CacheLayer<B> {
     refresh_manager: Option<Arc<RefreshManager>>,
     refresh_shutdown: Option<Arc<RefreshShutdownGuard>>,
     chunk_cache: Option<Arc<ChunkCache>>,
+    scoped: Option<Arc<ScopedRuntime>>,
     #[cfg(feature = "admin-api")]
     stats: Arc<GlobalStats>,
+}
+
+/// How long the layer waits for the version provider by default.
+const DEFAULT_VERSION_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Scoped-mode configuration shared by a layer and its services.
+struct ScopedRuntime {
+    provider: Arc<dyn DynVersionProvider>,
+    namespace: String,
+    timeout: Duration,
 }
 
 /// Drops the background auto-refresh task only once the last [`CacheLayer`]
@@ -232,6 +247,9 @@ pub struct CacheLayerBuilder<B> {
     policy: CachePolicy,
     key_policy: Arc<dyn KeyPolicy>,
     auto_refresh_config: Option<AutoRefreshConfig>,
+    version_provider: Option<Arc<dyn DynVersionProvider>>,
+    scoped_namespace: String,
+    version_timeout: Duration,
     #[cfg(feature = "admin-api")]
     stats: Option<Arc<GlobalStats>>,
 }
@@ -246,6 +264,9 @@ where
             policy: CachePolicy::default(),
             key_policy: Arc::new(KeyExtractor::default()),
             auto_refresh_config: None,
+            version_provider: None,
+            scoped_namespace: String::new(),
+            version_timeout: DEFAULT_VERSION_TIMEOUT,
             #[cfg(feature = "admin-api")]
             stats: None,
         }
@@ -347,6 +368,36 @@ where
         self
     }
 
+    /// Enables scoped caching: `key_policy` decides per request, and
+    /// `provider` is the version authority for its
+    /// [`Scoped`](CacheDecision::Scoped) decisions.
+    ///
+    /// For every scoped request the layer reads the current versions of the
+    /// key's group and scopes, folds them into the storage key, and stores a
+    /// fill only if those versions are still current when it completes. The
+    /// provider must be shared by every replica that shares cache entries;
+    /// see [`crate::version`].
+    pub fn scoped(mut self, key_policy: impl KeyPolicy, provider: impl VersionProvider) -> Self {
+        self.key_policy = Arc::new(key_policy);
+        self.version_provider = Some(Arc::new(provider));
+        self
+    }
+
+    /// How long to wait for each version-provider call (default 500 ms). A
+    /// read that times out bypasses the cache; a check that times out
+    /// discards the fill.
+    pub fn version_timeout(mut self, timeout: Duration) -> Self {
+        self.version_timeout = timeout;
+        self
+    }
+
+    /// Separates the scoped entries of layers that share a backend and a
+    /// version provider but must not share entries (default: empty).
+    pub fn scoped_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.scoped_namespace = namespace.into();
+        self
+    }
+
     /// Enables auto-refresh functionality with the provided configuration.
     ///
     /// When enabled, frequently accessed cache entries will be proactively
@@ -399,6 +450,14 @@ where
             None
         };
 
+        let scoped = self.version_provider.map(|provider| {
+            Arc::new(ScopedRuntime {
+                provider,
+                namespace: self.scoped_namespace,
+                timeout: self.version_timeout,
+            })
+        });
+
         CacheLayer {
             backend: self.backend,
             policy: self.policy,
@@ -407,6 +466,7 @@ where
             refresh_manager,
             refresh_shutdown,
             chunk_cache,
+            scoped,
             #[cfg(feature = "admin-api")]
             stats: self.stats.unwrap_or_else(|| Arc::new(GlobalStats::new())),
         }
@@ -658,6 +718,7 @@ where
             refresh_manager: self.refresh_manager.clone(),
             refresh_shutdown: self.refresh_shutdown.clone(),
             chunk_cache: self.chunk_cache.clone(),
+            scoped: self.scoped.clone(),
             #[cfg(feature = "admin-api")]
             stats: self.stats.clone(),
         }
@@ -675,6 +736,7 @@ pub struct CacheService<S, B> {
     #[allow(dead_code)]
     refresh_shutdown: Option<Arc<RefreshShutdownGuard>>,
     chunk_cache: Option<Arc<ChunkCache>>,
+    scoped: Option<Arc<ScopedRuntime>>,
     #[cfg(feature = "admin-api")]
     stats: Arc<GlobalStats>,
 }
@@ -897,32 +959,46 @@ where
 
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
         let (parts, body) = req.into_parts();
-        let key = self.decide_key(&parts);
+        let decision = self.decide(&parts);
         let req = Request::from_parts(parts, body);
-        let pipeline = Pipeline::new(self, &req, key);
+        let pipeline = Pipeline::new(self, &req, decision);
         Box::pin(pipeline.run(self.inner.clone(), req))
     }
 }
 
 impl<S, B> CacheService<S, B> {
-    /// Stage 1: decides whether this request may use the cache, and under
-    /// which key. Runs synchronously, before any I/O.
-    fn decide_key(&self, parts: &http::request::Parts) -> Option<String> {
+    /// Stage 1: decides whether this request may use the cache, and how.
+    /// Runs synchronously, before any I/O.
+    fn decide(&self, parts: &http::request::Parts) -> Decision {
         if !self.policy.should_cache_method(&parts.method)
             || (self.policy.respect_cache_control() && cache_control_disallows(&parts.headers))
             || parts.extensions.get::<BypassCache>().is_some()
         {
-            return None;
+            return Decision::Bypass;
         }
         match self.key_policy.decide(parts) {
             CacheDecision::Shared { key } => {
                 let cookie_bypass = parts.headers.contains_key(http::header::COOKIE)
                     && matches!(self.policy.cookie_policy(), CookiePolicy::Bypass);
-                (!cookie_bypass).then_some(key)
+                // A shared key must never address a scoped entry.
+                if cookie_bypass || key.starts_with(SCOPED_KEY_PREFIX) {
+                    Decision::Bypass
+                } else {
+                    Decision::Shared(key)
+                }
             }
-            CacheDecision::Bypass(_) => None,
+            CacheDecision::Scoped(key) => Decision::Scoped(key),
+            CacheDecision::Bypass(_) => Decision::Bypass,
         }
     }
+}
+
+/// Outcome of the decide stage, after the layer's own gates.
+enum Decision {
+    Shared(String),
+    /// Needs a version read before it has a storage key.
+    Scoped(ScopedKey),
+    Bypass,
 }
 
 type StampedeLocks = Arc<DashMap<String, Arc<Mutex<()>>>>;
@@ -952,6 +1028,14 @@ struct Pipeline<B> {
     req_if_range: Option<String>,
     range_request: Option<RangeRequest>,
     refresh_metadata: Option<RefreshMetadata>,
+    scoped: Option<Arc<ScopedRuntime>>,
+    /// The request was decided `Scoped`: its URI and keys stay out of logs,
+    /// and refresh, tags and ML events are off.
+    scoped_request: bool,
+    /// Set by the decide stage, resolved into `key` by the version read.
+    pending_scoped: Option<ScopedKey>,
+    /// The versions a scoped key was derived from; checked before storing.
+    snapshot: Option<VersionSnapshot>,
 }
 
 /// Where a hit was served from; selects the metric and stats it records.
@@ -993,8 +1077,14 @@ where
     fn new<S, ReqBody>(
         service: &CacheService<S, B>,
         req: &Request<ReqBody>,
-        key: Option<String>,
+        decision: Decision,
     ) -> Self {
+        let (key, pending_scoped) = match decision {
+            Decision::Shared(key) => (Some(key), None),
+            Decision::Scoped(key) => (None, Some(key)),
+            Decision::Bypass => (None, None),
+        };
+        let scoped_request = pending_scoped.is_some();
         let headers = req.headers();
         let is_head = req.method() == Method::HEAD;
         let has_cookie = headers.contains_key(http::header::COOKIE);
@@ -1006,12 +1096,20 @@ where
             None
         };
         #[cfg(feature = "serde")]
-        let ml = MlLogContext::from_request(service.policy.ml_logging(), req);
+        let ml = if scoped_request {
+            None
+        } else {
+            MlLogContext::from_request(service.policy.ml_logging(), req)
+        };
         Self {
             backend: service.backend.clone(),
             policy: service.policy.clone(),
             locks: service.locks.clone(),
-            refresh_manager: service.refresh_manager.clone(),
+            refresh_manager: if scoped_request {
+                None
+            } else {
+                service.refresh_manager.clone()
+            },
             chunk_cache: service.chunk_cache.clone(),
             #[cfg(feature = "admin-api")]
             stats: service.stats.clone(),
@@ -1023,11 +1121,17 @@ where
             method: req.method().clone(),
             uri: req.uri().clone(),
             is_head,
-            auth_check: SharedAuthCheck::from_request(
-                has_authorization,
-                has_cookie,
-                service.policy.cookie_policy(),
-            ),
+            // Scoped keys partition who may share a response, so the
+            // shared-cache credential rules do not apply to them.
+            auth_check: if scoped_request {
+                SharedAuthCheck::scoped()
+            } else {
+                SharedAuthCheck::from_request(
+                    has_authorization,
+                    has_cookie,
+                    service.policy.cookie_policy(),
+                )
+            },
             accept_gzip: accept_encoding.accepts("gzip"),
             accept_encoding,
             has_range_header: headers.contains_key(http::header::RANGE),
@@ -1037,13 +1141,17 @@ where
                 .map(|s| s.trim().to_owned()),
             range_request: parse_range_header(headers),
             refresh_metadata,
+            scoped: service.scoped.clone(),
+            scoped_request,
+            pending_scoped,
+            snapshot: None,
         }
     }
 
     async fn run<S, ReqBody, ResBody>(
         mut self,
         inner: S,
-        req: Request<ReqBody>,
+        mut req: Request<ReqBody>,
     ) -> Result<Response<SyncBoxBody>, BoxError>
     where
         S: Service<Request<ReqBody>, Response = Response<ResBody>> + Send + 'static,
@@ -1054,7 +1162,18 @@ where
         ResBody::Error: Into<BoxError> + Send,
     {
         #[cfg(feature = "tracing")]
-        tracing::debug!(method = %self.method, uri = %self.uri, "cache_call");
+        tracing::debug!(method = %self.method, uri = %self.uri_for_log(), "cache_call");
+
+        if let Some(scoped_key) = self.pending_scoped.take() {
+            if let Err(reason) = self.resolve_scoped(&scoped_key).await {
+                #[cfg(feature = "metrics")]
+                counter!("tower_http_cache.scoped.bypass", "reason" => reason.as_str())
+                    .increment(1);
+                #[cfg(feature = "tracing")]
+                tracing::debug!(reason = reason.as_str(), "scoped_bypass");
+                req.extensions_mut().insert(CacheBypassed::new(reason));
+            }
+        }
 
         #[cfg(feature = "serde")]
         if self.key.is_none() {
@@ -1076,6 +1195,42 @@ where
         }
 
         self.fetch_and_store(inner, req, primary_guard).await
+    }
+
+    /// Version stage of a scoped request: reads the versions of its group and
+    /// scopes and derives the storage key from them. Any failure bypasses
+    /// the cache for this request.
+    async fn resolve_scoped(&mut self, key: &ScopedKey) -> Result<(), BypassReason> {
+        let Some(runtime) = self.scoped.clone() else {
+            return Err(BypassReason::NO_VERSION_PROVIDER);
+        };
+        let read = tokio::time::timeout(
+            runtime.timeout,
+            runtime.provider.read_dyn(key.group(), key.scope_ids()),
+        )
+        .await;
+        let snapshot = match read {
+            Err(_elapsed) => return Err(BypassReason::VERSION_TIMEOUT),
+            Ok(Err(_)) => return Err(BypassReason::VERSION_ERROR),
+            Ok(Ok(VersionRead::Unverified(_))) => return Err(BypassReason::VERSION_UNVERIFIED),
+            Ok(Ok(VersionRead::Current(snapshot))) => snapshot,
+        };
+        if !snapshot.covers(key) {
+            return Err(BypassReason::VERSION_ERROR);
+        }
+        self.key = Some(scoped_storage_key(&runtime.namespace, key, &snapshot));
+        self.snapshot = Some(snapshot);
+        Ok(())
+    }
+
+    /// The URI as logs may show it: scoped requests never log theirs.
+    #[cfg(feature = "tracing")]
+    fn uri_for_log(&self) -> &dyn std::fmt::Display {
+        if self.scoped_request {
+            &"[scoped]"
+        } else {
+            &self.uri
+        }
     }
 
     fn usable(&self, entry: &CacheEntry, request_headers: &HeaderMap) -> bool {
@@ -1361,7 +1516,7 @@ where
             #[cfg(feature = "tracing")]
             tracing::debug!(
                 method = %self.method,
-                uri = %self.uri,
+                uri = %self.uri_for_log(),
                 is_range = is_range_request,
                 is_partial = is_partial_response,
                 "range_request_passthrough"
@@ -1381,7 +1536,7 @@ where
             #[cfg(feature = "tracing")]
             tracing::debug!(
                 method = %self.method,
-                uri = %self.uri,
+                uri = %self.uri_for_log(),
                 decision = ?streaming_decision,
                 content_type = ?content_type,
                 size = ?extract_size_info(&size_hint, content_length),
@@ -1403,27 +1558,15 @@ where
         let cache_bytes = collected.to_bytes();
         let mut response_bytes = cache_bytes.clone();
 
-        let should_store = self.key.is_some()
-            && should_store_response(
-                &parts.headers,
-                &self.policy,
-                &cache_bytes,
-                streaming,
-                self.is_head,
-                self.auth_check,
-            );
-
-        if should_store {
+        if let Some(ttl) = self.admit(&parts, &cache_bytes, streaming).await {
             self.store(
                 &mut parts,
                 cache_bytes,
                 &request_headers,
                 &mut response_bytes,
+                ttl,
             )
             .await;
-        } else {
-            #[cfg(feature = "metrics")]
-            counter!("tower_http_cache.store_skipped").increment(1);
         }
 
         drop(primary_guard);
@@ -1443,6 +1586,81 @@ where
         Ok(Response::from_parts(parts, boxed_body))
     }
 
+    /// Admission stage: returns the TTL to store the response with, or `None`
+    /// if it must not be stored. Scoped responses must pass the scoped rules
+    /// (see [`crate::admission`]) and a version check, so a fill fetched
+    /// before an advance is never published under the old versions.
+    async fn admit(
+        &mut self,
+        parts: &http::response::Parts,
+        cache_bytes: &Bytes,
+        streaming: bool,
+    ) -> Option<Duration> {
+        // Only a resolved scoped request has a snapshot (and a key).
+        if let Some(snapshot) = self.snapshot.take() {
+            return match crate::admission::admit_scoped(
+                parts,
+                &self.policy,
+                cache_bytes.len(),
+                streaming,
+                self.is_head,
+            ) {
+                Ok(ttl) => self.fill_is_current(&snapshot).await.then_some(ttl),
+                Err(reason) => {
+                    #[cfg(feature = "metrics")]
+                    {
+                        counter!("tower_http_cache.scoped.admission_rejected", "reason" => reason)
+                            .increment(1);
+                        counter!("tower_http_cache.store_skipped").increment(1);
+                    }
+                    #[cfg(feature = "tracing")]
+                    tracing::debug!(reason, "scoped_admission_rejected");
+                    let _ = reason;
+                    None
+                }
+            };
+        }
+        if self.key.is_none()
+            || !should_store_response(
+                &parts.headers,
+                &self.policy,
+                cache_bytes,
+                streaming,
+                self.is_head,
+                self.auth_check,
+            )
+        {
+            #[cfg(feature = "metrics")]
+            counter!("tower_http_cache.store_skipped").increment(1);
+            return None;
+        }
+        self.policy
+            .ttl_for(parts.status)
+            .filter(|ttl| !ttl.is_zero())
+    }
+
+    /// Guarded fill: whether the versions a scoped response was fetched
+    /// under are still current. Anything but a definite yes discards it.
+    async fn fill_is_current(&self, snapshot: &VersionSnapshot) -> bool {
+        let Some(runtime) = &self.scoped else {
+            return false;
+        };
+        let check =
+            tokio::time::timeout(runtime.timeout, runtime.provider.is_current_dyn(snapshot)).await;
+        let reason = match check {
+            Ok(Ok(true)) => return true,
+            Ok(Ok(false)) => "superseded",
+            Ok(Err(_)) => "version_error",
+            Err(_elapsed) => "version_timeout",
+        };
+        #[cfg(feature = "metrics")]
+        counter!("tower_http_cache.scoped.fill_discarded", "reason" => reason).increment(1);
+        #[cfg(feature = "tracing")]
+        tracing::debug!(reason, "scoped_fill_discarded");
+        let _ = reason;
+        false
+    }
+
     /// Stores an admitted response. When the layer compresses the stored
     /// payload and the client accepts gzip, the live response is switched to
     /// the compressed bytes as well.
@@ -1452,16 +1670,11 @@ where
         cache_bytes: Bytes,
         request_headers: &HeaderMap,
         response_bytes: &mut Bytes,
+        ttl: Duration,
     ) {
         let Some(key) = self.key.clone() else {
             return;
         };
-        let Some(ttl) = self.policy.ttl_for(parts.status) else {
-            return;
-        };
-        if ttl.is_zero() {
-            return;
-        }
 
         if let Some(ref chunk_cache) = self.chunk_cache {
             populate_chunk_cache(
@@ -1509,7 +1722,13 @@ where
         // `extract_tags` returns an empty vector unless `TagPolicy::enabled`
         // is set, which defaults to false -- so this is inert for anyone who
         // has not opted in.
-        let tags = self.policy.extract_tags(&self.method, &self.uri);
+        // Scoped entries are reached only through their versions, never by
+        // tag.
+        let tags = if self.scoped_request {
+            Vec::new()
+        } else {
+            self.policy.extract_tags(&self.method, &self.uri)
+        };
         let entry = if tags.is_empty() {
             entry
         } else {
@@ -1652,7 +1871,7 @@ enum HitState {
     Expired,
 }
 
-fn cache_control_disallows(headers: &HeaderMap) -> bool {
+pub(crate) fn cache_control_disallows(headers: &HeaderMap) -> bool {
     headers
         .get_all(CACHE_CONTROL)
         .iter()
@@ -1823,6 +2042,15 @@ struct SharedAuthCheck {
 }
 
 impl SharedAuthCheck {
+    /// Scoped requests: the key policy has already partitioned callers.
+    fn scoped() -> Self {
+        Self {
+            requires_shared_public: false,
+            has_non_bypass_cookie: false,
+            has_authorization: false,
+        }
+    }
+
     fn from_request(
         has_authorization: bool,
         has_cookie: bool,
