@@ -729,6 +729,8 @@ where
                 }
             };
 
+            let request_headers = request.headers().clone();
+
             // Call the inner service
             let service = inner;
             let response = match service.oneshot(request).await {
@@ -791,12 +793,25 @@ where
             if let Some(ttl) = policy.ttl_for(parts.status) {
                 if !ttl.is_zero() {
                     if let Some(ref cc) = chunk_cache {
-                        populate_chunk_cache(cc, &key, &parts, &policy, &cache_bytes, ttl);
+                        populate_chunk_cache(
+                            cc,
+                            &key,
+                            &parts,
+                            &request_headers,
+                            &policy,
+                            &cache_bytes,
+                            ttl,
+                        );
                     }
 
                     let stale_for = policy.stale_while_revalidate();
                     let (compressed_bytes, headers_to_cache, compressed) =
-                        prepare_cached_payload_and_headers(&parts.headers, &policy, cache_bytes);
+                        prepare_cached_payload_and_headers(
+                            &parts.headers,
+                            &request_headers,
+                            &policy,
+                            cache_bytes,
+                        );
 
                     let entry = CacheEntry::new(
                         parts.status,
@@ -923,7 +938,11 @@ where
             {
                 if let Some(entry) = chunk_cache.get(key_ref) {
                     let auth_allowed =
-                        cached_entry_allows_auth_and_vary(&entry.metadata.headers, auth_check);
+                        cached_entry_allows_auth_and_vary(&entry.metadata.headers, auth_check)
+                            && crate::vary::entry_matches_request(
+                                &entry.metadata.headers,
+                                req.headers(),
+                            );
                     let encoding_allowed =
                         upstream_encoding_accepted(&entry.metadata.headers, &accept_encoding);
                     let if_range_ok = if_range_matches(
@@ -988,7 +1007,12 @@ where
                 if let Ok(Some(hit)) = backend.get(key_ref).await {
                     match classify_hit(hit, stale_window, refresh_before) {
                         HitState::Fresh(entry)
-                            if is_usable_hit(&entry, auth_check, &accept_encoding) =>
+                            if is_usable_hit(
+                                &entry,
+                                auth_check,
+                                &accept_encoding,
+                                req.headers(),
+                            ) =>
                         {
                             #[cfg(feature = "metrics")]
                             counter!("tower_http_cache.hit").increment(1);
@@ -1014,7 +1038,12 @@ where
                             return Ok(entry.into_response_with_options(accept_gzip, is_head));
                         }
                         HitState::Stale(entry)
-                            if is_usable_hit(&entry, auth_check, &accept_encoding) =>
+                            if is_usable_hit(
+                                &entry,
+                                auth_check,
+                                &accept_encoding,
+                                req.headers(),
+                            ) =>
                         {
                             #[cfg(feature = "metrics")]
                             counter!("tower_http_cache.stale_hit").increment(1);
@@ -1062,7 +1091,12 @@ where
                         if let Ok(Some(hit)) = backend.get(key_ref).await {
                             match classify_hit(hit, stale_window, refresh_before) {
                                 HitState::Fresh(entry)
-                                    if is_usable_hit(&entry, auth_check, &accept_encoding) =>
+                                    if is_usable_hit(
+                                        &entry,
+                                        auth_check,
+                                        &accept_encoding,
+                                        req.headers(),
+                                    ) =>
                                 {
                                     #[cfg(feature = "metrics")]
                                     counter!("tower_http_cache.hit_after_wait").increment(1);
@@ -1083,7 +1117,12 @@ where
                                     );
                                 }
                                 HitState::Stale(entry)
-                                    if is_usable_hit(&entry, auth_check, &accept_encoding) =>
+                                    if is_usable_hit(
+                                        &entry,
+                                        auth_check,
+                                        &accept_encoding,
+                                        req.headers(),
+                                    ) =>
                                 {
                                     #[cfg(feature = "metrics")]
                                     counter!("tower_http_cache.stale_served").increment(1);
@@ -1129,7 +1168,7 @@ where
                         if let HitState::Fresh(entry) =
                             classify_hit(hit, stale_window, refresh_before)
                         {
-                            if is_usable_hit(&entry, auth_check, &accept_encoding) {
+                            if is_usable_hit(&entry, auth_check, &accept_encoding, req.headers()) {
                                 #[cfg(feature = "metrics")]
                                 counter!("tower_http_cache.hit_after_lock").increment(1);
                                 #[cfg(feature = "admin-api")]
@@ -1160,6 +1199,13 @@ where
 
             #[cfg(feature = "metrics")]
             let start = std::time::Instant::now();
+            // The origin call consumes the request; keep its headers so the
+            // stored entry can record the `Vary` secondary key.
+            let request_headers = if key.is_some() {
+                req.headers().clone()
+            } else {
+                HeaderMap::new()
+            };
             let service = inner;
             let response = service.oneshot(req).await.map_err(|err| err.into())?;
             #[cfg(feature = "metrics")]
@@ -1279,6 +1325,7 @@ where
                                     chunk_cache,
                                     key_ref,
                                     &parts,
+                                    &request_headers,
                                     &policy,
                                     &cache_bytes,
                                     ttl,
@@ -1289,6 +1336,7 @@ where
                             let (compressed_bytes, headers_to_cache, compressed) =
                                 prepare_cached_payload_and_headers(
                                     &parts.headers,
+                                    &request_headers,
                                     &policy,
                                     cache_bytes,
                                 );
@@ -1588,6 +1636,7 @@ fn populate_chunk_cache(
     chunk_cache: &ChunkCache,
     key: &str,
     parts: &http::response::Parts,
+    request_headers: &HeaderMap,
     policy: &CachePolicy,
     cache_bytes: &Bytes,
     ttl: Duration,
@@ -1610,7 +1659,8 @@ fn populate_chunk_cache(
 
     let mut cached_headers = policy.headers_to_cache(&parts.headers);
     preserve_upstream_encoding_headers(&mut cached_headers, &parts.headers);
-    preserve_auth_vary_header(&mut cached_headers, &parts.headers);
+    preserve_header_if_missing(&mut cached_headers, &parts.headers, http::header::VARY);
+    crate::vary::record(&mut cached_headers, request_headers);
 
     let metadata = ChunkMetadata {
         total_size: cache_bytes.len() as u64,
@@ -1709,11 +1759,14 @@ fn is_usable_hit(
     entry: &CacheEntry,
     auth_check: SharedAuthCheck,
     accept_encoding: &AcceptEncoding,
+    request_headers: &HeaderMap,
 ) -> bool {
     let auth_and_vary_ok = cached_entry_allows_auth_and_vary(&entry.headers, auth_check);
     let encoding_ok =
         entry.compressed || upstream_encoding_accepted(&entry.headers, accept_encoding);
-    auth_and_vary_ok && encoding_ok
+    auth_and_vary_ok
+        && encoding_ok
+        && crate::vary::entry_matches_request(&entry.headers, request_headers)
 }
 
 fn vary_str_blocks_request(value: &str, auth_check: SharedAuthCheck) -> bool {
@@ -1751,24 +1804,6 @@ fn cached_entry_allows_auth_and_vary(
 ) -> bool {
     let auth_ok = !auth_check.requires_shared_public || cached_entry_allows_shared_auth(headers);
     auth_ok && cached_entry_vary_allows_request(headers, auth_check)
-}
-
-fn vary_str_mentions_shared_auth(value: &str) -> bool {
-    value.split(',').map(str::trim).any(|tok| {
-        tok == "*"
-            || tok.eq_ignore_ascii_case("cookie")
-            || tok.eq_ignore_ascii_case("authorization")
-    })
-}
-
-fn preserve_auth_vary_header(cached_headers: &mut Vec<(String, Vec<u8>)>, source: &HeaderMap) {
-    let mentions_auth_vary = source
-        .get_all(http::header::VARY)
-        .iter()
-        .any(|v| v.to_str().map_or(true, vary_str_mentions_shared_auth));
-    if mentions_auth_vary {
-        preserve_header_if_missing(cached_headers, source, http::header::VARY);
-    }
 }
 
 fn cache_control_allows_shared_auth_str(value: &str) -> bool {
@@ -1985,16 +2020,20 @@ fn preserve_upstream_encoding_headers(
 
 fn prepare_cached_payload_and_headers(
     headers: &HeaderMap,
+    request_headers: &HeaderMap,
     policy: &CachePolicy,
     raw_bytes: Bytes,
 ) -> (Bytes, Vec<(String, Vec<u8>)>, bool) {
     let mut cached_headers = policy.headers_to_cache(headers);
-    preserve_auth_vary_header(&mut cached_headers, headers);
+    // `Vary` is kept even when `header_allowlist` omits it: hits must still
+    // match it, and downstream caches must still see it.
+    preserve_header_if_missing(&mut cached_headers, headers, http::header::VARY);
 
     // Never double-compress upstream payloads that already carry Content-Encoding,
-    // and preserve Content-Encoding / Vary even when header_allowlist omits them.
+    // and preserve Content-Encoding even when header_allowlist omits it.
     if headers.contains_key(http::header::CONTENT_ENCODING) {
         preserve_upstream_encoding_headers(&mut cached_headers, headers);
+        crate::vary::record(&mut cached_headers, request_headers);
         return (raw_bytes, cached_headers, false);
     }
 
@@ -2021,6 +2060,7 @@ fn prepare_cached_payload_and_headers(
         merge_vary_accept_encoding_vec(&mut cached_headers);
     }
 
+    crate::vary::record(&mut cached_headers, request_headers);
     (stored_bytes, cached_headers, compressed)
 }
 

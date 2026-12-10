@@ -57,6 +57,7 @@ pub mod tags;
 /// UTC timestamp formatting. Private: replaces the former `chrono` dependency
 /// and is not part of the public API.
 mod time_fmt;
+mod vary;
 
 pub use chunks::{ChunkCache, ChunkCacheStats, ChunkMetadata, ChunkedEntry};
 pub use layer::{CacheLayer, CacheLayerBuilder, KeyExtractor};

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- A stored response whose `Vary` names request headers other than `Accept-Encoding`, `Cookie` and `Authorization` is now reused only for requests whose values for those headers match the request that produced it (RFC 9111 §4.1). Previously such responses were keyed by path and query alone. A response that varied on `Accept-Language`, or on an application header that identifies the caller, could therefore be served to a request with different values.
+
+### Changed
+
+- `Vary` is always stored with an entry, even when `header_allowlist` omits it, so hits keep it for downstream caches.
+- Entries that vary on such headers record a digest of the varying request values in an internal `:thc-vary-digest` pseudo-header. The values themselves are never stored. A name starting with `:` is not a valid HTTP field name, so the pseudo-header is never emitted. Custom codecs persist it like any other header. An entry written by an earlier version that varies on such headers has no digest, so it is refetched once instead of served.
+
 ## [0.8.1] - 2026-12-10
 
 ### Security
