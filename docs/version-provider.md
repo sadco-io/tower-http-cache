@@ -212,4 +212,15 @@ Each scoped request makes one `read`, and each scoped miss also makes one
 `CacheLayerBuilder::version_timeout` (default 500 ms). A read that fails or
 times out bypasses the cache and inserts `CacheBypassed` into the request; a
 check that fails discards the fill. Size the connection pool for the scoped
-request rate. Measure both calls before you enable scoped caching broadly.
+request rate.
+
+With the `metrics` feature, the layer records:
+- `tower_http_cache.version_provider.read_seconds` and `check_seconds`
+  histograms, for p95/p99;
+- `tower_http_cache.version_provider.error{op, kind}` and `unverified{reason}`
+  counters;
+- `tower_http_cache.decision{outcome, reason}`, which shows how many
+  requests used scoped keys and why the rest bypassed.
+
+Measure these before you enable scoped caching broadly. `benches/scoped_latency.rs`
+shows how provider latency adds to every scoped hit.

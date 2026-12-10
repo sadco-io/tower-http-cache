@@ -72,8 +72,8 @@ pub use chunks::{ChunkCache, ChunkCacheStats, ChunkMetadata, ChunkedEntry};
 pub use error::BuildError;
 pub use invalidation::{InvalidationError, InvalidationHandle};
 pub use key::{
-    BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey, ScopedRequest,
-    from_extension,
+    BypassCache, BypassReason, CacheBypassed, CacheDecision, CoalesceDeadline, KeyPolicy,
+    ScopedKey, ScopedRequest, from_extension,
 };
 pub use layer::{CacheLayer, CacheLayerBuilder, KeyExtractor};
 #[cfg(feature = "serde")]

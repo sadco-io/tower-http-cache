@@ -270,6 +270,15 @@ impl BypassReason {
     pub const VERSION_TIMEOUT: Self = Self("version_timeout");
     /// The version provider could not vouch for the group's versions.
     pub const VERSION_UNVERIFIED: Self = Self("version_unverified");
+    /// The cache policy does not cache the request's method.
+    pub const METHOD: Self = Self("method");
+    /// The request's `Cache-Control`/`Pragma` asked not to use stored
+    /// responses.
+    pub const REQUEST_CACHE_CONTROL: Self = Self("request_cache_control");
+    /// A shared request carried a cookie under `CookiePolicy::Bypass`.
+    pub const COOKIE: Self = Self("cookie");
+    /// A shared key used the prefix reserved for scoped entries.
+    pub const RESERVED_KEY: Self = Self("reserved_key");
 
     /// Creates a reason with an application-defined, low-cardinality label.
     pub const fn new(label: &'static str) -> Self {
@@ -349,6 +358,16 @@ impl CacheBypassed {
         self.reason
     }
 }
+
+/// Request extension bounding how long the request waits for another
+/// request's in-flight fill of the same key. Past it, the request calls the
+/// inner service itself.
+///
+/// It tightens, never loosens, the layer's
+/// [`coalesce_timeout`](crate::layer::CacheLayerBuilder::coalesce_timeout).
+/// Set it from middleware that knows the request's deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoalesceDeadline(pub std::time::Instant);
 
 #[cfg(test)]
 mod tests {
