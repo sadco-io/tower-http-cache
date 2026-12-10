@@ -45,6 +45,7 @@ pub mod chunks;
 #[cfg(feature = "serde")]
 pub mod codec;
 pub mod error;
+pub mod key;
 pub mod layer;
 pub mod logging;
 pub mod policy;
@@ -60,6 +61,7 @@ mod time_fmt;
 mod vary;
 
 pub use chunks::{ChunkCache, ChunkCacheStats, ChunkMetadata, ChunkedEntry};
+pub use key::{BypassCache, BypassReason, CacheDecision, KeyPolicy};
 pub use layer::{CacheLayer, CacheLayerBuilder, KeyExtractor};
 #[cfg(feature = "serde")]
 pub use logging::CacheEvent;
