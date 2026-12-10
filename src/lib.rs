@@ -45,7 +45,10 @@ pub mod backend;
 pub mod chunks;
 #[cfg(feature = "serde")]
 pub mod codec;
+#[cfg(feature = "conformance")]
+pub mod conformance;
 pub mod error;
+pub mod invalidation;
 pub mod key;
 pub mod layer;
 pub mod logging;
@@ -67,6 +70,7 @@ pub use admission::{
 };
 pub use chunks::{ChunkCache, ChunkCacheStats, ChunkMetadata, ChunkedEntry};
 pub use error::BuildError;
+pub use invalidation::{InvalidationError, InvalidationHandle};
 pub use key::{
     BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey, ScopedRequest,
     from_extension,

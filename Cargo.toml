@@ -63,6 +63,9 @@ metrics = ["dep:metrics"]
 tracing = ["dep:tracing"]
 compression = ["dep:flate2"]
 admin-api = ["serde"]
+# `conformance::check_provider` and `conformance::FaultInjector`, for testing
+# `VersionProvider` implementations and the applications that use them.
+conformance = []
 
 [dev-dependencies]
 tokio = { version = "1.53.3", features = ["full"] }
@@ -136,6 +139,10 @@ required-features = ["in-memory"]
 [[test]]
 name = "scoped_redaction"
 required-features = ["in-memory", "tracing"]
+
+[[test]]
+name = "scoped_redis"
+required-features = ["redis-backend", "in-memory"]
 
 [[test]]
 name = "redis_example"
