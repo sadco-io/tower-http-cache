@@ -6,22 +6,48 @@
 - `CacheBackend` trait: abstract storage API with async `get`, `set`, `invalidate` methods.
 - `CacheEntry`: encoded representation of cached responses (status, headers, body metadata, TTL).
 - `KeyExtractor`: strategy object for deriving cache keys (path, query, custom closures).
+- `KeyPolicy` (`key` module): decides per request, from `http::request::Parts` (method, URI, headers, extensions), whether the cache is used and how: `CacheDecision::Shared { key }`, `Scoped(ScopedKey)` or `Bypass(BypassReason)`. `KeyExtractor` is the method-and-URI special case and stays the default. `from_extension::<T: ScopedRequest>()` builds a policy from the extension authentication inserted.
+- `VersionProvider` (`version` module): the authority for scoped keys' versions. Each group (for example a tenant) has a random epoch and per-scope `u64` revisions. `LocalVersionProvider` is the process-local implementation; shared deployments implement the trait over their own store (`docs/version-provider.md`).
+- `InvalidationHandle` (`invalidation` module): validates and publishes `AdvanceBatch`es and epoch rotations.
+- `ResponseAdmission` (`admission` module): the replaceable eligibility rule for storing scoped responses; the default requires the `CacheEligible` response extension.
 - `CachePolicy`: ttl, negative ttl, stale-while-revalidate window, refresh-before threshold, body size limits, status/method/header filters, cache-control handling.
 - Builder configuration (TTL, negative TTL, key extractor) exposed via `CacheLayer::builder`.
 - `CacheCodec`: pluggable serialization strategy for the shared backends (default `PostcardCodec`).
 - `codec::envelope`: the versioned header wrapped around every codec payload written to a shared backend. Normative reference for the wire format.
 
 ## Request Flow
-1. Incoming request enters `CacheService::call`.
-2. Extract key using configured `KeyExtractor`.
-3. Check backend (`get`).
-   - On hit: deserialize entry, rebuild response, return immediately.
-   - On miss: acquire stampede guard and continue.
-4. Await inner service response.
-5. Serialize response body into `CacheEntry` (respecting policy for status codes, headers, etc.).
-6. Write to backend (`set`) with TTL, release guard, return response.
+`CacheService::call` splits the request into parts, decides synchronously, then
+runs a `Pipeline` of stages:
+
+1. **Decide.** The layer's own gates run first: cacheable method, request
+   `Cache-Control`/`Pragma`, and the `BypassCache` extension. Then the
+   `KeyPolicy` decides. A `Shared` decision keeps the cookie bypass.
+2. **Version** (scoped only). Read the group's epoch and scope revisions from
+   the `VersionProvider` under `version_timeout`, and derive the storage key:
+   `thc:scoped:` + SHA-256 over namespace, application key, group, epoch and
+   each sorted scope's revision. If the provider fails, times out or answers
+   `Unverified`, the request bypasses and carries `CacheBypassed`.
+3. **Chunk-cache hit.** Range requests are served from `ChunkCache` when it
+   holds a usable entry.
+4. **Lookup.** Backend `get`, freshness classification, single-flight
+   (`StampedeGuard`), stale-while-revalidate, and the double-checked read after
+   the lock is taken. A hit is usable only if the `Vary` digest, the shared
+   credential rules and `Accept-Encoding` all match.
+5. **Fetch.** Call the inner service. Range responses and streaming bodies the
+   policy excludes pass through.
+6. **Admit.**
+   - Shared responses use `should_store_response` and `ttl_for`.
+   - Scoped responses use the fixed scoped rules and `ResponseAdmission`, then
+     `VersionProvider::is_current` on the snapshot from stage 2. A superseded
+     fill is discarded.
+7. **Store.** Populate the chunk cache, prepare the payload (compression, the
+   header allowlist, the `Vary` digest), attach tags (shared only), call
+   backend `set`, and record refresh metadata (shared only).
 
 ## Stampede Protection
+- Waiters are bounded by `coalesce_timeout` (scoped requests: 5 s by default)
+  and by a `CoalesceDeadline` request extension. A waiter past its bound calls
+  the inner service itself.
 - Use per-key async mutex or coalescing future stored in backend guard map.
 - On miss, first caller populates; others await result or serve stale depending on policy.
 - Guard storage maintained via `dashmap` keyed by cache key to avoid global lock.
@@ -96,7 +122,30 @@ Redis path.
 - Stale-while-revalidate: configurable window allowing stale responses while a single refresher repopulates the cache, with optional refresh-before threshold to trigger proactive refresh.
 - Cache policy knobs: respect Cache-Control headers, limit cacheable body sizes, allow custom method predicates and header allowlists.
 
+## Scoped Caching
+- **Coherence by key, not deletion.** An advance changes the revisions read by
+  every replica, so every replica derives new keys. Superseded entries stay in
+  L1 and L2 until TTL or eviction removes them, but nothing can reach them.
+- **Provider invariants** (`version` module docs, checked by the
+  `conformance` feature): revisions never decrease within an epoch; batches
+  apply atomically; retired epochs apply nothing; epochs are never reused;
+  readers never create epochs; `advance` is durable before it returns;
+  unverifiable state reads as `Unverified`.
+- **The `Vary` digest.** Entries whose `Vary` names request headers other
+  than `Accept-Encoding`, `Cookie` and `Authorization` carry a SHA-256 digest
+  of those request values. It is stored in the crate-internal
+  `:thc-vary-digest` pseudo-header, which is never emitted. Hits compare it.
+- **Redaction.** Scoped requests never log their URI. Scoped keys are logged
+  as an 8-character digest prefix. Scoped requests skip ML events, tag
+  indexing and auto-refresh.
+
 ## Observability
+- `tower_http_cache.decision{outcome, reason}` per request;
+  `version_provider.read_seconds` and `check_seconds` histograms;
+  `version_provider.error{op, kind}` and `unverified{reason}`;
+  `scoped.admission_rejected{reason}` and `scoped.fill_discarded{reason}`;
+  `invalidation.outcome{result}` and `invalidation.delay_seconds`;
+  `coalesce_timeout`.
 - Emit metrics: hits, misses, stale served, write errors.
 - Optional tracing spans with key hash (not raw key) for privacy.
 - Event hooks (Rust callbacks) for custom logging or invalidation triggers.
