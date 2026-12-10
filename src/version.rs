@@ -13,7 +13,10 @@
 //! shares cache entries, and it must keep the invariants below. The crate
 //! ships [`LocalVersionProvider`], which is process-local, for tests, single
 //! replicas and examples. Multi-replica deployments implement the trait over
-//! their own durable store.
+//! their own durable store: see
+//! [`docs/version-provider.md`](https://github.com/sadco-io/tower-http-cache/blob/master/docs/version-provider.md)
+//! for a reference relational implementation, and the `conformance` feature
+//! for checks of the invariants below.
 //!
 //! # Provider invariants
 //!

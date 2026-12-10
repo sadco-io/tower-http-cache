@@ -19,6 +19,7 @@ pub use crate::backend::{CacheBackend, CacheEntry};
 pub use crate::chunks::{ChunkCache, ChunkCacheStats, ChunkMetadata, ChunkedEntry};
 #[cfg(feature = "serde")]
 pub use crate::codec::{CacheCodec, PostcardCodec};
+pub use crate::invalidation::InvalidationHandle;
 pub use crate::key::{
     BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey, ScopedRequest,
     from_extension,

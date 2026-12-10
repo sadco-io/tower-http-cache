@@ -61,7 +61,7 @@ impl ScopedRequest for Caller {
 
 #[derive(Clone)]
 struct AppState {
-    provider: LocalVersionProvider,
+    invalidation: InvalidationHandle<LocalVersionProvider>,
     /// Stands in for the database: order id to update count.
     orders: Arc<Mutex<HashMap<u32, u64>>>,
     /// Stands in for the commit sequence the database would assign.
@@ -130,12 +130,15 @@ async fn update_order(
     *state.orders.lock().unwrap().entry(id).or_default() += 1;
     let revision = state.commit_sequence.fetch_add(1, Ordering::SeqCst) + 1;
 
+    // A real application stores the group's epoch alongside its revisions.
     let group = GroupId::from(caller.tenant);
-    let Some(epoch) = state.provider.epoch(&group) else {
+    let Some(epoch) = state.invalidation.provider().epoch(&group) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let batch = AdvanceBatch::new(group, epoch).scope(format!("order:{id}"), Revision(revision));
-    match state.provider.advance(&batch).await {
+    let batch = AdvanceBatch::new(group, epoch)
+        .scope(format!("order:{id}"), Revision(revision))
+        .committed_at(std::time::SystemTime::now());
+    match state.invalidation.advance(&batch).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -144,8 +147,11 @@ async fn update_order(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let provider = LocalVersionProvider::new();
+    let invalidation = InvalidationHandle::new(provider.clone());
     // Each group gets its epoch when it is provisioned; readers never create one.
-    provider.ensure_group(&GroupId::from("acme"));
+    invalidation
+        .rotate_epoch(&GroupId::from("acme"), None)
+        .await?;
 
     let cache = CacheLayer::builder(InMemoryBackend::new(10_000))
         .ttl(Duration::from_secs(300))
@@ -153,7 +159,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .try_build()?;
 
     let state = AppState {
-        provider,
+        invalidation,
         orders: Arc::default(),
         commit_sequence: Arc::default(),
         origin_calls: Arc::default(),
