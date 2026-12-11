@@ -32,3 +32,19 @@ impl CacheError {
         matches!(self, CacheError::Unsupported(_))
     }
 }
+
+/// A [`CacheLayerBuilder`](crate::layer::CacheLayerBuilder) configuration that
+/// cannot work as written, reported by
+/// [`try_build`](crate::layer::CacheLayerBuilder::try_build).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum BuildError {
+    /// Auto-refresh re-fetches entries outside any request, so it cannot read
+    /// the versions a scoped entry depends on.
+    #[error("auto-refresh cannot be combined with scoped caching")]
+    ScopedWithAutoRefresh,
+    /// A response admission policy only applies to scoped requests, which
+    /// need a version provider.
+    #[error("a response admission policy was set without a version provider")]
+    AdmissionWithoutVersionProvider,
+}

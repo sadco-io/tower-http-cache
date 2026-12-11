@@ -14,7 +14,7 @@ Use this checklist before publishing a new version to crates.io.
       with an empty `ignore` list
 - [ ] No clippy warnings: `cargo clippy --all-features --all-targets -- -D warnings`
 - [ ] Documentation builds: `cargo doc --no-deps --all-features`
-- [ ] Benchmarks compile: `cargo test --no-run --benches --features in-memory,serde`
+- [ ] Benchmarks compile: `cargo test --no-run --benches --features in-memory,serde,conformance`
       — **run `cargo bench` locally only, and never add it to CI**: Criterion
       executes the whole suite, which takes minutes and produces timings that are
       meaningless on a shared runner

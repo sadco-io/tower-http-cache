@@ -40,11 +40,16 @@
 
 #[cfg(feature = "admin-api")]
 pub mod admin;
+pub mod admission;
 pub mod backend;
 pub mod chunks;
 #[cfg(feature = "serde")]
 pub mod codec;
+#[cfg(feature = "conformance")]
+pub mod conformance;
 pub mod error;
+pub mod invalidation;
+pub mod key;
 pub mod layer;
 pub mod logging;
 pub mod policy;
@@ -57,8 +62,19 @@ pub mod tags;
 /// UTC timestamp formatting. Private: replaces the former `chrono` dependency
 /// and is not part of the public API.
 mod time_fmt;
+mod vary;
+pub mod version;
 
+pub use admission::{
+    Admission, CacheEligible, CacheIneligible, RequireEligible, ResponseAdmission,
+};
 pub use chunks::{ChunkCache, ChunkCacheStats, ChunkMetadata, ChunkedEntry};
+pub use error::BuildError;
+pub use invalidation::{InvalidationError, InvalidationHandle};
+pub use key::{
+    BypassCache, BypassReason, CacheBypassed, CacheDecision, CoalesceDeadline, KeyPolicy,
+    ScopedKey, ScopedRequest, from_extension,
+};
 pub use layer::{CacheLayer, CacheLayerBuilder, KeyExtractor};
 #[cfg(feature = "serde")]
 pub use logging::CacheEvent;
@@ -68,6 +84,10 @@ pub use range::{RangeHandling, RangeRequest};
 pub use request_id::RequestId;
 pub use streaming::{StreamingDecision, StreamingPolicy};
 pub use tags::{TagIndex, TagPolicy};
+pub use version::{
+    AdvanceBatch, AdvanceOutcome, AdvanceReport, Epoch, GroupId, LocalVersionProvider, Revision,
+    RotateOutcome, ScopeId, VersionError, VersionProvider, VersionRead, VersionSnapshot,
+};
 
 #[cfg(feature = "admin-api")]
 pub use admin::{AdminConfig, AdminError, AdminState};

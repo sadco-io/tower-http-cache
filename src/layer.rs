@@ -21,22 +21,31 @@ use metrics::{counter, histogram};
 
 #[cfg(feature = "admin-api")]
 use crate::admin::stats::GlobalStats;
+use crate::admission::{RequireEligible, ResponseAdmission};
 #[cfg(feature = "in-memory")]
 use crate::backend::memory::InMemoryBackend;
 use crate::backend::{CacheBackend, CacheEntry, CacheRead};
 use crate::chunks::{ChunkCache, ChunkMetadata, ChunkedEntry};
+use crate::error::BuildError;
+use crate::key::{
+    BypassCache, BypassReason, CacheBypassed, CacheDecision, CoalesceDeadline, KeyPolicy, ScopedKey,
+};
 #[cfg(feature = "serde")]
 use crate::logging::{CacheEvent, CacheEventType, MLLoggingConfig};
 #[cfg(feature = "compression")]
 use crate::policy::CompressionStrategy;
 use crate::policy::{CachePolicy, CompressionConfig, CookiePolicy};
-use crate::range::{RangeHandling, is_partial_content, parse_range_header};
+use crate::range::{RangeHandling, RangeRequest, is_partial_content, parse_range_header};
 use crate::refresh::{AutoRefreshConfig, RefreshCallback, RefreshManager, RefreshMetadata};
 #[cfg(feature = "serde")]
 use crate::request_id::RequestId;
 #[cfg(feature = "tracing")]
 use crate::streaming::extract_size_info;
 use crate::streaming::{StreamingDecision, should_stream};
+use crate::version::{
+    DynVersionProvider, SCOPED_KEY_PREFIX, VersionProvider, VersionRead, VersionSnapshot,
+    scoped_storage_key,
+};
 
 pub type BoxError = Box<dyn StdError + Send + Sync>;
 
@@ -117,13 +126,29 @@ type KeyExtractorFn = Arc<dyn Fn(&Method, &Uri) -> Option<String> + Send + Sync>
 pub struct CacheLayer<B> {
     backend: B,
     policy: CachePolicy,
-    key_extractor: KeyExtractor,
+    key_policy: Arc<dyn KeyPolicy>,
     locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     refresh_manager: Option<Arc<RefreshManager>>,
     refresh_shutdown: Option<Arc<RefreshShutdownGuard>>,
     chunk_cache: Option<Arc<ChunkCache>>,
+    scoped: Option<Arc<ScopedRuntime>>,
+    coalesce_timeout: Option<Duration>,
     #[cfg(feature = "admin-api")]
     stats: Arc<GlobalStats>,
+}
+
+/// How long a scoped request waits for another request's fill by default.
+const DEFAULT_SCOPED_COALESCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the layer waits for the version provider by default.
+const DEFAULT_VERSION_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Scoped-mode configuration shared by a layer and its services.
+struct ScopedRuntime {
+    provider: Arc<dyn DynVersionProvider>,
+    admission: Arc<dyn ResponseAdmission>,
+    namespace: String,
+    timeout: Duration,
 }
 
 /// Drops the background auto-refresh task only once the last [`CacheLayer`]
@@ -214,12 +239,28 @@ impl Default for KeyExtractor {
     }
 }
 
+/// A `KeyExtractor` is the method-and-URI special case of a [`KeyPolicy`]:
+/// a key means [`CacheDecision::Shared`], `None` means a bypass.
+impl KeyPolicy for KeyExtractor {
+    fn decide(&self, request: &http::request::Parts) -> CacheDecision {
+        match self.extract(&request.method, &request.uri) {
+            Some(key) => CacheDecision::Shared { key },
+            None => CacheDecision::Bypass(crate::key::BypassReason::NOT_CACHEABLE),
+        }
+    }
+}
+
 /// Builder for configuring [`CacheLayer`] instances.
 pub struct CacheLayerBuilder<B> {
     backend: B,
     policy: CachePolicy,
-    key_extractor: KeyExtractor,
+    key_policy: Arc<dyn KeyPolicy>,
     auto_refresh_config: Option<AutoRefreshConfig>,
+    version_provider: Option<Arc<dyn DynVersionProvider>>,
+    response_admission: Option<Arc<dyn ResponseAdmission>>,
+    scoped_namespace: String,
+    version_timeout: Duration,
+    coalesce_timeout: Option<Duration>,
     #[cfg(feature = "admin-api")]
     stats: Option<Arc<GlobalStats>>,
 }
@@ -232,8 +273,13 @@ where
         Self {
             backend,
             policy: CachePolicy::default(),
-            key_extractor: KeyExtractor::default(),
+            key_policy: Arc::new(KeyExtractor::default()),
             auto_refresh_config: None,
+            version_provider: None,
+            response_admission: None,
+            scoped_namespace: String::new(),
+            version_timeout: DEFAULT_VERSION_TIMEOUT,
+            coalesce_timeout: None,
             #[cfg(feature = "admin-api")]
             stats: None,
         }
@@ -320,9 +366,90 @@ where
         self
     }
 
+    /// Sets the [`KeyExtractor`] used to derive cache keys from the method
+    /// and URI. Shorthand for [`key_policy`](Self::key_policy).
     pub fn key_extractor(mut self, extractor: KeyExtractor) -> Self {
-        self.key_extractor = extractor;
+        self.key_policy = Arc::new(extractor);
         self
+    }
+
+    /// Sets the [`KeyPolicy`] that decides, per request, whether the cache is
+    /// used and under which key. The policy sees the request's method, URI,
+    /// headers and extensions. Replaces any [`key_extractor`](Self::key_extractor).
+    pub fn key_policy(mut self, policy: impl KeyPolicy) -> Self {
+        self.key_policy = Arc::new(policy);
+        self
+    }
+
+    /// Enables scoped caching: `key_policy` decides per request, and
+    /// `provider` is the version authority for its
+    /// [`Scoped`](CacheDecision::Scoped) decisions.
+    ///
+    /// For every scoped request the layer reads the current versions of the
+    /// key's group and scopes, folds them into the storage key, and stores a
+    /// fill only if those versions are still current when it completes. The
+    /// provider must be shared by every replica that shares cache entries;
+    /// see [`crate::version`].
+    pub fn scoped(mut self, key_policy: impl KeyPolicy, provider: impl VersionProvider) -> Self {
+        self.key_policy = Arc::new(key_policy);
+        self.version_provider = Some(Arc::new(provider));
+        self
+    }
+
+    /// How long to wait for each version-provider call (default 500 ms). A
+    /// read that times out bypasses the cache; a check that times out
+    /// discards the fill.
+    pub fn version_timeout(mut self, timeout: Duration) -> Self {
+        self.version_timeout = timeout;
+        self
+    }
+
+    /// Bounds how long a request waits for another request's in-flight fill
+    /// of the same key before calling the inner service itself. Without it,
+    /// shared requests wait as long as the fill takes and scoped requests wait
+    /// at most 5 s. A [`CoalesceDeadline`] request extension can shorten the
+    /// wait per request.
+    pub fn coalesce_timeout(mut self, timeout: Duration) -> Self {
+        self.coalesce_timeout = Some(timeout);
+        self
+    }
+
+    /// Separates the scoped entries of layers that share a backend and a
+    /// version provider but must not share entries (default: empty).
+    pub fn scoped_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.scoped_namespace = namespace.into();
+        self
+    }
+
+    /// Replaces the eligibility rule of scoped admission (default:
+    /// [`RequireEligible`]). The fixed
+    /// rules in [`crate::admission`] still apply. Only meaningful together
+    /// with [`scoped`](Self::scoped).
+    pub fn response_admission(mut self, admission: impl ResponseAdmission) -> Self {
+        self.response_admission = Some(Arc::new(admission));
+        self
+    }
+
+    /// Like [`build`](Self::build), but rejects configurations that cannot
+    /// work as written instead of accepting them:
+    ///
+    /// - scoped caching with auto-refresh: refresh re-fetches entries
+    ///   outside any request, so it cannot read the versions a scoped entry
+    ///   depends on, and `build` leaves scoped entries unrefreshed;
+    /// - a [`response_admission`](Self::response_admission) without a
+    ///   version provider, which `build` ignores.
+    pub fn try_build(self) -> Result<CacheLayer<B>, BuildError> {
+        let auto_refresh = self
+            .auto_refresh_config
+            .as_ref()
+            .is_some_and(|config| config.enabled);
+        match (self.version_provider.is_some(), auto_refresh) {
+            (true, true) => Err(BuildError::ScopedWithAutoRefresh),
+            (false, _) if self.response_admission.is_some() => {
+                Err(BuildError::AdmissionWithoutVersionProvider)
+            }
+            _ => Ok(self.build()),
+        }
     }
 
     /// Enables auto-refresh functionality with the provided configuration.
@@ -348,6 +475,17 @@ where
     }
 
     pub fn build(self) -> CacheLayer<B> {
+        #[cfg(feature = "tracing")]
+        if self.version_provider.is_some()
+            && self
+                .auto_refresh_config
+                .as_ref()
+                .is_some_and(|config| config.enabled)
+        {
+            tracing::warn!(
+                "auto-refresh does not apply to scoped requests; use try_build to reject this configuration"
+            );
+        }
         let refresh_before = self.policy.refresh_before();
         let refresh_manager = self
             .auto_refresh_config
@@ -377,14 +515,26 @@ where
             None
         };
 
+        let response_admission = self.response_admission;
+        let scoped = self.version_provider.map(|provider| {
+            Arc::new(ScopedRuntime {
+                provider,
+                admission: response_admission.unwrap_or_else(|| Arc::new(RequireEligible)),
+                namespace: self.scoped_namespace,
+                timeout: self.version_timeout,
+            })
+        });
+
         CacheLayer {
             backend: self.backend,
             policy: self.policy,
-            key_extractor: self.key_extractor,
+            key_policy: self.key_policy,
             locks: Arc::new(DashMap::new()),
             refresh_manager,
             refresh_shutdown,
             chunk_cache,
+            scoped,
+            coalesce_timeout: self.coalesce_timeout,
             #[cfg(feature = "admin-api")]
             stats: self.stats.unwrap_or_else(|| Arc::new(GlobalStats::new())),
         }
@@ -486,7 +636,13 @@ where
     }
 
     pub fn with_key_extractor(mut self, extractor: KeyExtractor) -> Self {
-        self.key_extractor = extractor;
+        self.key_policy = Arc::new(extractor);
+        self
+    }
+
+    /// Replaces the [`KeyPolicy`]; see [`CacheLayerBuilder::key_policy`].
+    pub fn with_key_policy(mut self, policy: impl KeyPolicy) -> Self {
+        self.key_policy = Arc::new(policy);
         self
     }
 
@@ -625,11 +781,13 @@ where
             inner,
             backend: self.backend.clone(),
             policy: self.policy.clone(),
-            key_extractor: self.key_extractor.clone(),
+            key_policy: self.key_policy.clone(),
             locks: self.locks.clone(),
             refresh_manager: self.refresh_manager.clone(),
             refresh_shutdown: self.refresh_shutdown.clone(),
             chunk_cache: self.chunk_cache.clone(),
+            scoped: self.scoped.clone(),
+            coalesce_timeout: self.coalesce_timeout,
             #[cfg(feature = "admin-api")]
             stats: self.stats.clone(),
         }
@@ -641,12 +799,14 @@ pub struct CacheService<S, B> {
     inner: S,
     backend: B,
     policy: CachePolicy,
-    key_extractor: KeyExtractor,
+    key_policy: Arc<dyn KeyPolicy>,
     locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     refresh_manager: Option<Arc<RefreshManager>>,
     #[allow(dead_code)]
     refresh_shutdown: Option<Arc<RefreshShutdownGuard>>,
     chunk_cache: Option<Arc<ChunkCache>>,
+    scoped: Option<Arc<ScopedRuntime>>,
+    coalesce_timeout: Option<Duration>,
     #[cfg(feature = "admin-api")]
     stats: Arc<GlobalStats>,
 }
@@ -729,6 +889,8 @@ where
                 }
             };
 
+            let request_headers = request.headers().clone();
+
             // Call the inner service
             let service = inner;
             let response = match service.oneshot(request).await {
@@ -791,12 +953,25 @@ where
             if let Some(ttl) = policy.ttl_for(parts.status) {
                 if !ttl.is_zero() {
                     if let Some(ref cc) = chunk_cache {
-                        populate_chunk_cache(cc, &key, &parts, &policy, &cache_bytes, ttl);
+                        populate_chunk_cache(
+                            cc,
+                            &key,
+                            &parts,
+                            &request_headers,
+                            &policy,
+                            &cache_bytes,
+                            ttl,
+                        );
                     }
 
                     let stale_for = policy.stale_while_revalidate();
                     let (compressed_bytes, headers_to_cache, compressed) =
-                        prepare_cached_payload_and_headers(&parts.headers, &policy, cache_bytes);
+                        prepare_cached_payload_and_headers(
+                            &parts.headers,
+                            &request_headers,
+                            &policy,
+                            cache_bytes,
+                        );
 
                     let entry = CacheEntry::new(
                         parts.status,
@@ -853,546 +1028,897 @@ where
     }
 
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
-        let method = req.method().clone();
-        let uri = req.uri().clone();
-        let is_head = method == Method::HEAD;
-        let should_cache_method = self.policy.should_cache_method(&method);
-        let request_bypass =
-            self.policy.respect_cache_control() && cache_control_disallows(req.headers());
-        let has_cookie = req.headers().contains_key(http::header::COOKIE);
-        let has_authorization = req.headers().contains_key(http::header::AUTHORIZATION);
-        let cookie_policy = self.policy.cookie_policy();
-        let cookie_bypass = has_cookie && matches!(cookie_policy, CookiePolicy::Bypass);
-        let auth_check =
-            SharedAuthCheck::from_request(has_authorization, has_cookie, cookie_policy);
-        let accept_encoding = AcceptEncoding::from_headers(req.headers());
-        let accept_gzip = accept_encoding.accepts("gzip");
-        let has_range_header = req.headers().contains_key(http::header::RANGE);
-        let req_if_range = req
-            .headers()
-            .get(http::header::IF_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_owned());
+        let (parts, body) = req.into_parts();
+        let decision = self.decide(&parts);
+        let req = Request::from_parts(parts, body);
+        let pipeline = Pipeline::new(self, &req, decision);
+        Box::pin(pipeline.run(self.inner.clone(), req))
+    }
+}
 
-        let key = if should_cache_method && !request_bypass && !cookie_bypass {
-            self.key_extractor.extract(&method, &uri)
-        } else {
-            None
-        };
-
-        let backend = self.backend.clone();
-        let policy = self.policy.clone();
-        let locks = self.locks.clone();
-        let inner = self.inner.clone();
-        let stale_window = policy.stale_while_revalidate();
-        let refresh_before = policy.refresh_before();
-        let refresh_manager = self.refresh_manager.clone();
-        let chunk_cache = self.chunk_cache.clone();
-        #[cfg(feature = "admin-api")]
-        let stats = self.stats.clone();
-        #[cfg(feature = "serde")]
-        let ml_ctx = MlLogContext::from_request(policy.ml_logging(), &req);
-        #[cfg(feature = "serde")]
-        let call_start = ml_ctx.as_ref().map(|_| std::time::Instant::now());
-
-        // Check for range request early
-        let range_request = parse_range_header(req.headers());
-
-        // Prepare refresh metadata if auto-refresh is enabled
-        let refresh_metadata = if refresh_manager.is_some() && key.is_some() && !is_head {
-            Some(RefreshMetadata::from_request(&req))
-        } else {
-            None
-        };
-
-        Box::pin(async move {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(method = %method, uri = %uri, "cache_call");
-
-            #[cfg(feature = "serde")]
-            if key.is_none() {
-                if let Some(ref ml) = ml_ctx {
-                    ml.event(CacheEventType::Bypass, uri.to_string())
-                        .log(&ml.config);
+impl<S, B> CacheService<S, B> {
+    /// Stage 1: decides whether this request may use the cache, and how.
+    /// Runs synchronously, before any I/O.
+    fn decide(&self, parts: &http::request::Parts) -> Decision {
+        if !self.policy.should_cache_method(&parts.method) {
+            return Decision::Bypass(BypassReason::METHOD);
+        }
+        if self.policy.respect_cache_control() && cache_control_disallows(&parts.headers) {
+            return Decision::Bypass(BypassReason::REQUEST_CACHE_CONTROL);
+        }
+        if let Some(bypass) = parts.extensions.get::<BypassCache>() {
+            return Decision::Bypass(bypass.reason());
+        }
+        match self.key_policy.decide(parts) {
+            CacheDecision::Shared { key } => {
+                if parts.headers.contains_key(http::header::COOKIE)
+                    && matches!(self.policy.cookie_policy(), CookiePolicy::Bypass)
+                {
+                    Decision::Bypass(BypassReason::COOKIE)
+                } else if key.starts_with(SCOPED_KEY_PREFIX) {
+                    // A shared key must never address a scoped entry.
+                    Decision::Bypass(BypassReason::RESERVED_KEY)
+                } else {
+                    Decision::Shared(key)
                 }
             }
+            CacheDecision::Scoped(key) => Decision::Scoped(key),
+            CacheDecision::Bypass(reason) => Decision::Bypass(reason),
+        }
+    }
+}
 
-            // Try to serve from chunk cache if this is a range request
-            if let (Some(range_req), Some(chunk_cache), Some(key_ref)) =
-                (range_request.as_ref(), &chunk_cache, &key)
-            {
-                if let Some(entry) = chunk_cache.get(key_ref) {
-                    let auth_allowed =
-                        cached_entry_allows_auth_and_vary(&entry.metadata.headers, auth_check);
-                    let encoding_allowed =
-                        upstream_encoding_accepted(&entry.metadata.headers, &accept_encoding);
-                    let if_range_ok = if_range_matches(
-                        req_if_range.as_deref(),
-                        entry.metadata.etag.as_deref(),
-                        entry.metadata.last_modified.as_deref(),
-                    );
-                    if auth_allowed && encoding_allowed && if_range_ok {
-                        // Check if range is satisfiable and normalize it
-                        if let Some(normalized) = range_req.normalize(entry.metadata.total_size) {
-                            let end = normalized
-                                .end
-                                .unwrap_or_else(|| entry.metadata.total_size.saturating_sub(1));
+/// Outcome of the decide stage, after the layer's own gates.
+enum Decision {
+    Shared(String),
+    /// Needs a version read before it has a storage key.
+    Scoped(ScopedKey),
+    Bypass(BypassReason),
+}
 
-                            // Try to get range from chunks
-                            if let Some(range_data) = entry.get_range(normalized.start, end) {
-                                let range_len = range_data.len();
-                                #[cfg(feature = "metrics")]
-                                counter!("tower_http_cache.chunk_cache_hit").increment(1);
-                                #[cfg(feature = "admin-api")]
-                                stats.record_hit(key_ref);
+type StampedeLocks = Arc<DashMap<String, Arc<Mutex<()>>>>;
 
-                                #[cfg(feature = "tracing")]
-                                tracing::debug!(
-                                    key = %key_ref,
-                                    start = normalized.start,
-                                    end = end,
-                                    "chunk_cache_hit"
-                                );
+/// Per-request state shared by the stages of [`CacheService::call`]:
+/// chunk-cache hit, lookup (with single-flight), fetch, admission and store.
+struct Pipeline<B> {
+    backend: B,
+    policy: CachePolicy,
+    locks: StampedeLocks,
+    refresh_manager: Option<Arc<RefreshManager>>,
+    chunk_cache: Option<Arc<ChunkCache>>,
+    #[cfg(feature = "admin-api")]
+    stats: Arc<GlobalStats>,
+    #[cfg(feature = "serde")]
+    ml: Option<MlLogContext>,
+    #[cfg(feature = "serde")]
+    call_start: Option<std::time::Instant>,
+    key: Option<String>,
+    method: Method,
+    uri: Uri,
+    is_head: bool,
+    auth_check: SharedAuthCheck,
+    accept_encoding: AcceptEncoding,
+    accept_gzip: bool,
+    has_range_header: bool,
+    req_if_range: Option<String>,
+    range_request: Option<RangeRequest>,
+    refresh_metadata: Option<RefreshMetadata>,
+    scoped: Option<Arc<ScopedRuntime>>,
+    /// The request was decided `Scoped`: its URI and keys stay out of logs,
+    /// and refresh, tags and ML events are off.
+    scoped_request: bool,
+    /// Set by the decide stage, resolved into `key` by the version read.
+    pending_scoped: Option<ScopedKey>,
+    /// The scoped key and the versions its storage key was derived from;
+    /// checked before storing.
+    fill: Option<ScopedFill>,
+    /// Why the request does not use the cache, if it does not.
+    bypass_reason: Option<BypassReason>,
+    /// When a request waiting for another's fill gives up and calls the
+    /// inner service itself.
+    coalesce_until: Option<tokio::time::Instant>,
+}
 
-                                let response = build_chunk_hit_response(
-                                    &entry,
-                                    if is_head { Bytes::new() } else { range_data },
-                                    normalized.start,
-                                    end,
-                                )?;
+struct ScopedFill {
+    key: ScopedKey,
+    snapshot: VersionSnapshot,
+}
 
-                                #[cfg(feature = "serde")]
-                                if let (Some(ml), Some(t0)) = (&ml_ctx, call_start) {
-                                    ml.event(CacheEventType::Hit, key_ref.as_str())
-                                        .with_hit(true)
-                                        .with_status(response.status())
-                                        .with_version(response.version())
-                                        .with_size(range_len)
-                                        .with_latency(t0.elapsed())
-                                        .log(&ml.config);
-                                }
+/// Where a hit was served from; selects the metric and stats it records.
+#[derive(Clone, Copy)]
+enum HitKind {
+    /// Fresh entry on the first lookup.
+    Fresh,
+    /// Stale entry served while another request refreshes it.
+    StaleServed,
+    /// Fresh entry found after waiting for the in-flight fill.
+    FreshAfterWait,
+    /// Fresh entry found by the double-checked read after taking the lock.
+    FreshAfterLock,
+}
 
-                                let _ = range_len;
-                                return Ok(response);
-                            }
+#[cfg(feature = "metrics")]
+impl HitKind {
+    fn counter_name(self) -> &'static str {
+        match self {
+            HitKind::Fresh => "tower_http_cache.hit",
+            HitKind::StaleServed => "tower_http_cache.stale_served",
+            HitKind::FreshAfterWait => "tower_http_cache.hit_after_wait",
+            HitKind::FreshAfterLock => "tower_http_cache.hit_after_lock",
+        }
+    }
+}
+
+/// Result of the lookup stage.
+enum Lookup {
+    Hit(Response<SyncBoxBody>),
+    /// Go to the origin, holding the single-flight lock if it was acquired.
+    Miss(Option<StampedeGuard>),
+}
+
+impl<B> Pipeline<B>
+where
+    B: CacheBackend,
+{
+    fn new<S, ReqBody>(
+        service: &CacheService<S, B>,
+        req: &Request<ReqBody>,
+        decision: Decision,
+    ) -> Self {
+        let (key, pending_scoped, bypass_reason) = match decision {
+            Decision::Shared(key) => (Some(key), None, None),
+            Decision::Scoped(key) => (None, Some(key), None),
+            Decision::Bypass(reason) => (None, None, Some(reason)),
+        };
+        let scoped_request = pending_scoped.is_some();
+        let coalesce_limit = service
+            .coalesce_timeout
+            .or(scoped_request.then_some(DEFAULT_SCOPED_COALESCE_TIMEOUT))
+            .map(|limit| tokio::time::Instant::now() + limit);
+        let coalesce_deadline = req
+            .extensions()
+            .get::<CoalesceDeadline>()
+            .map(|deadline| tokio::time::Instant::from_std(deadline.0));
+        let coalesce_until = match (coalesce_limit, coalesce_deadline) {
+            (Some(limit), Some(deadline)) => Some(limit.min(deadline)),
+            (limit, deadline) => limit.or(deadline),
+        };
+        let headers = req.headers();
+        let is_head = req.method() == Method::HEAD;
+        let has_cookie = headers.contains_key(http::header::COOKIE);
+        let has_authorization = headers.contains_key(http::header::AUTHORIZATION);
+        let accept_encoding = AcceptEncoding::from_headers(headers);
+        let refresh_metadata = if service.refresh_manager.is_some() && key.is_some() && !is_head {
+            Some(RefreshMetadata::from_request(req))
+        } else {
+            None
+        };
+        #[cfg(feature = "serde")]
+        let ml = if scoped_request {
+            None
+        } else {
+            MlLogContext::from_request(service.policy.ml_logging(), req)
+        };
+        Self {
+            backend: service.backend.clone(),
+            policy: service.policy.clone(),
+            locks: service.locks.clone(),
+            refresh_manager: if scoped_request {
+                None
+            } else {
+                service.refresh_manager.clone()
+            },
+            chunk_cache: service.chunk_cache.clone(),
+            #[cfg(feature = "admin-api")]
+            stats: service.stats.clone(),
+            #[cfg(feature = "serde")]
+            call_start: ml.as_ref().map(|_| std::time::Instant::now()),
+            #[cfg(feature = "serde")]
+            ml,
+            key,
+            method: req.method().clone(),
+            uri: req.uri().clone(),
+            is_head,
+            // Scoped keys partition who may share a response, so the
+            // shared-cache credential rules do not apply to them.
+            auth_check: if scoped_request {
+                SharedAuthCheck::scoped()
+            } else {
+                SharedAuthCheck::from_request(
+                    has_authorization,
+                    has_cookie,
+                    service.policy.cookie_policy(),
+                )
+            },
+            accept_gzip: accept_encoding.accepts("gzip"),
+            accept_encoding,
+            has_range_header: headers.contains_key(http::header::RANGE),
+            req_if_range: headers
+                .get(http::header::IF_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_owned()),
+            range_request: parse_range_header(headers),
+            refresh_metadata,
+            scoped: service.scoped.clone(),
+            scoped_request,
+            pending_scoped,
+            fill: None,
+            bypass_reason,
+            coalesce_until,
+        }
+    }
+
+    async fn run<S, ReqBody, ResBody>(
+        mut self,
+        inner: S,
+        mut req: Request<ReqBody>,
+    ) -> Result<Response<SyncBoxBody>, BoxError>
+    where
+        S: Service<Request<ReqBody>, Response = Response<ResBody>> + Send + 'static,
+        S::Future: Send + 'static,
+        S::Error: Into<BoxError> + Send,
+        ReqBody: Send + 'static,
+        ResBody: Body<Data = Bytes> + Send + 'static,
+        ResBody::Error: Into<BoxError> + Send,
+    {
+        #[cfg(feature = "tracing")]
+        tracing::debug!(method = %self.method, uri = %self.uri_for_log(), "cache_call");
+
+        if let Some(scoped_key) = self.pending_scoped.take() {
+            if let Err(reason) = self.resolve_scoped(scoped_key).await {
+                #[cfg(feature = "tracing")]
+                tracing::debug!(reason = reason.as_str(), "scoped_bypass");
+                self.bypass_reason = Some(reason);
+                req.extensions_mut().insert(CacheBypassed::new(reason));
+            }
+        }
+
+        #[cfg(feature = "metrics")]
+        {
+            let (outcome, reason) = match (self.bypass_reason, self.key.is_some()) {
+                (Some(reason), _) => ("bypass", reason.as_str()),
+                (None, true) if self.scoped_request => ("scoped", "current"),
+                (None, true) => ("shared", "key"),
+                (None, false) => ("bypass", BypassReason::NOT_CACHEABLE.as_str()),
+            };
+            counter!("tower_http_cache.decision", "outcome" => outcome, "reason" => reason)
+                .increment(1);
+        }
+
+        #[cfg(feature = "serde")]
+        if self.key.is_none() {
+            if let Some(ref ml) = self.ml {
+                ml.event(CacheEventType::Bypass, self.uri.to_string())
+                    .log(&ml.config);
+            }
+        }
+
+        let mut primary_guard = None;
+        if let Some(key) = self.key.clone() {
+            if let Some(response) = self.chunk_hit(&key, req.headers())? {
+                return Ok(response);
+            }
+            match self.lookup(&key, req.headers()).await {
+                Lookup::Hit(response) => return Ok(response),
+                Lookup::Miss(guard) => primary_guard = guard,
+            }
+        }
+
+        self.fetch_and_store(inner, req, primary_guard).await
+    }
+
+    /// Version stage of a scoped request: reads the versions of its group and
+    /// scopes and derives the storage key from them. Any failure bypasses
+    /// the cache for this request.
+    async fn resolve_scoped(&mut self, key: ScopedKey) -> Result<(), BypassReason> {
+        let Some(runtime) = self.scoped.clone() else {
+            return Err(BypassReason::NO_VERSION_PROVIDER);
+        };
+        #[cfg(feature = "metrics")]
+        let started = std::time::Instant::now();
+        let read = tokio::time::timeout(
+            runtime.timeout,
+            runtime.provider.read_dyn(key.group(), key.scope_ids()),
+        )
+        .await;
+        #[cfg(feature = "metrics")]
+        histogram!("tower_http_cache.version_provider.read_seconds")
+            .record(started.elapsed().as_secs_f64());
+        let snapshot = match read {
+            Err(_elapsed) => {
+                record_provider_error("read", "timeout");
+                return Err(BypassReason::VERSION_TIMEOUT);
+            }
+            Ok(Err(_)) => {
+                record_provider_error("read", "error");
+                return Err(BypassReason::VERSION_ERROR);
+            }
+            Ok(Ok(VersionRead::Unverified(reason))) => {
+                #[cfg(feature = "metrics")]
+                counter!("tower_http_cache.version_provider.unverified", "reason" => reason)
+                    .increment(1);
+                let _ = reason;
+                return Err(BypassReason::VERSION_UNVERIFIED);
+            }
+            Ok(Ok(VersionRead::Current(snapshot))) => snapshot,
+        };
+        if !snapshot.covers(&key) {
+            record_provider_error("read", "incomplete_snapshot");
+            return Err(BypassReason::VERSION_ERROR);
+        }
+        self.key = Some(scoped_storage_key(&runtime.namespace, &key, &snapshot));
+        self.fill = Some(ScopedFill { key, snapshot });
+        Ok(())
+    }
+
+    /// The URI as logs may show it: scoped requests never log theirs.
+    #[cfg(feature = "tracing")]
+    fn uri_for_log(&self) -> &dyn std::fmt::Display {
+        if self.scoped_request {
+            &"[scoped]"
+        } else {
+            &self.uri
+        }
+    }
+
+    fn usable(&self, entry: &CacheEntry, request_headers: &HeaderMap) -> bool {
+        is_usable_hit(
+            entry,
+            self.auth_check,
+            &self.accept_encoding,
+            request_headers,
+        )
+    }
+
+    /// Serves a range request from the chunk cache when it holds a usable,
+    /// satisfiable entry.
+    fn chunk_hit(
+        &self,
+        key: &str,
+        request_headers: &HeaderMap,
+    ) -> Result<Option<Response<SyncBoxBody>>, BoxError> {
+        let (Some(range_req), Some(chunk_cache)) = (&self.range_request, &self.chunk_cache) else {
+            return Ok(None);
+        };
+        if let Some(entry) = chunk_cache.get(key) {
+            let auth_allowed =
+                cached_entry_allows_auth_and_vary(&entry.metadata.headers, self.auth_check)
+                    && crate::vary::entry_matches_request(&entry.metadata.headers, request_headers);
+            let encoding_allowed =
+                upstream_encoding_accepted(&entry.metadata.headers, &self.accept_encoding);
+            let if_range_ok = if_range_matches(
+                self.req_if_range.as_deref(),
+                entry.metadata.etag.as_deref(),
+                entry.metadata.last_modified.as_deref(),
+            );
+            if auth_allowed && encoding_allowed && if_range_ok {
+                if let Some(normalized) = range_req.normalize(entry.metadata.total_size) {
+                    let end = normalized
+                        .end
+                        .unwrap_or_else(|| entry.metadata.total_size.saturating_sub(1));
+                    if let Some(range_data) = entry.get_range(normalized.start, end) {
+                        let range_len = range_data.len();
+                        #[cfg(feature = "metrics")]
+                        counter!("tower_http_cache.chunk_cache_hit").increment(1);
+                        #[cfg(feature = "admin-api")]
+                        self.stats.record_hit(key);
+
+                        #[cfg(feature = "tracing")]
+                        tracing::debug!(
+                            key = key_for_log(key),
+                            start = normalized.start,
+                            end = end,
+                            "chunk_cache_hit"
+                        );
+
+                        let response = build_chunk_hit_response(
+                            &entry,
+                            if self.is_head {
+                                Bytes::new()
+                            } else {
+                                range_data
+                            },
+                            normalized.start,
+                            end,
+                        )?;
+
+                        #[cfg(feature = "serde")]
+                        if let (Some(ml), Some(t0)) = (&self.ml, self.call_start) {
+                            ml.event(CacheEventType::Hit, key)
+                                .with_hit(true)
+                                .with_status(response.status())
+                                .with_version(response.version())
+                                .with_size(range_len)
+                                .with_latency(t0.elapsed())
+                                .log(&ml.config);
                         }
+
+                        let _ = range_len;
+                        return Ok(Some(response));
                     }
                 }
-
-                #[cfg(feature = "metrics")]
-                counter!("tower_http_cache.chunk_cache_miss").increment(1);
             }
+        }
 
-            let mut stale_entry: Option<CacheEntry> = None;
-            if let Some(ref key_ref) = key {
-                if let Ok(Some(hit)) = backend.get(key_ref).await {
+        #[cfg(feature = "metrics")]
+        counter!("tower_http_cache.chunk_cache_miss").increment(1);
+        Ok(None)
+    }
+
+    /// Records a hit and converts the entry into the response.
+    fn serve_hit(&self, key: &str, entry: CacheEntry, kind: HitKind) -> Response<SyncBoxBody> {
+        #[cfg(feature = "metrics")]
+        counter!(kind.counter_name()).increment(1);
+        #[cfg(feature = "admin-api")]
+        match kind {
+            HitKind::StaleServed => self.stats.record_stale_hit(key),
+            _ => self.stats.record_hit(key),
+        }
+        if matches!(kind, HitKind::Fresh) {
+            if let Some(ref manager) = self.refresh_manager {
+                manager.tracker().record_hit(key);
+            }
+        }
+        #[cfg(feature = "serde")]
+        if let (Some(ml), Some(t0)) = (&self.ml, self.call_start) {
+            let event_type = match kind {
+                HitKind::StaleServed => CacheEventType::StaleHit,
+                _ => CacheEventType::Hit,
+            };
+            ml.event(event_type, key)
+                .with_hit(true)
+                .with_status(entry.status)
+                .with_version(entry.version)
+                .with_size(entry.body.len())
+                .with_latency(t0.elapsed())
+                .log(&ml.config);
+        }
+        let _ = key;
+        entry.into_response_with_options(self.accept_gzip, self.is_head)
+    }
+
+    /// Looks the key up, coordinating concurrent misses through the
+    /// single-flight lock so only one request per key goes to the origin.
+    async fn lookup(&self, key: &str, request_headers: &HeaderMap) -> Lookup {
+        let stale_window = self.policy.stale_while_revalidate();
+        let refresh_before = self.policy.refresh_before();
+
+        let mut stale_entry: Option<CacheEntry> = None;
+        if let Ok(Some(hit)) = self.backend.get(key).await {
+            match classify_hit(hit, stale_window, refresh_before) {
+                HitState::Fresh(entry) if self.usable(&entry, request_headers) => {
+                    return Lookup::Hit(self.serve_hit(key, entry, HitKind::Fresh));
+                }
+                HitState::Stale(entry) if self.usable(&entry, request_headers) => {
+                    #[cfg(feature = "metrics")]
+                    counter!("tower_http_cache.stale_hit").increment(1);
+                    if let Some(ref manager) = self.refresh_manager {
+                        manager.tracker().record_hit(key);
+                    }
+                    stale_entry = Some(entry);
+                }
+                _ => {}
+            }
+        }
+
+        let mut primary_guard: Option<StampedeGuard> = None;
+        match StampedeGuard::acquire_handle(self.locks.clone(), key.to_owned()).await {
+            StampedeHandle::Primary(guard) => {
+                primary_guard = Some(guard);
+            }
+            StampedeHandle::Secondary(lock) => {
+                if let Some(entry) = stale_entry {
+                    return Lookup::Hit(self.serve_hit(key, entry, HitKind::StaleServed));
+                }
+
+                let waited = match self.coalesce_until {
+                    Some(until) => tokio::time::timeout_at(until, lock.lock_owned()).await.ok(),
+                    None => Some(lock.lock_owned().await),
+                };
+                let Some(secondary_guard) = waited else {
+                    // The fill is taking too long: fetch independently.
+                    #[cfg(feature = "metrics")]
+                    counter!("tower_http_cache.coalesce_timeout").increment(1);
+                    return Lookup::Miss(None);
+                };
+                drop(secondary_guard);
+
+                if let Ok(Some(hit)) = self.backend.get(key).await {
                     match classify_hit(hit, stale_window, refresh_before) {
-                        HitState::Fresh(entry)
-                            if is_usable_hit(&entry, auth_check, &accept_encoding) =>
-                        {
-                            #[cfg(feature = "metrics")]
-                            counter!("tower_http_cache.hit").increment(1);
-                            #[cfg(feature = "admin-api")]
-                            stats.record_hit(key_ref);
-
-                            // Record hit for auto-refresh tracking
-                            if let Some(ref manager) = refresh_manager {
-                                manager.tracker().record_hit(key_ref);
-                            }
-
-                            #[cfg(feature = "serde")]
-                            if let (Some(ml), Some(t0)) = (&ml_ctx, call_start) {
-                                ml.event(CacheEventType::Hit, key_ref.as_str())
-                                    .with_hit(true)
-                                    .with_status(entry.status)
-                                    .with_version(entry.version)
-                                    .with_size(entry.body.len())
-                                    .with_latency(t0.elapsed())
-                                    .log(&ml.config);
-                            }
-
-                            return Ok(entry.into_response_with_options(accept_gzip, is_head));
+                        HitState::Fresh(entry) if self.usable(&entry, request_headers) => {
+                            return Lookup::Hit(self.serve_hit(
+                                key,
+                                entry,
+                                HitKind::FreshAfterWait,
+                            ));
                         }
-                        HitState::Stale(entry)
-                            if is_usable_hit(&entry, auth_check, &accept_encoding) =>
-                        {
-                            #[cfg(feature = "metrics")]
-                            counter!("tower_http_cache.stale_hit").increment(1);
-
-                            // Record hit for auto-refresh tracking
-                            if let Some(ref manager) = refresh_manager {
-                                manager.tracker().record_hit(key_ref);
-                            }
-
-                            stale_entry = Some(entry);
+                        HitState::Stale(entry) if self.usable(&entry, request_headers) => {
+                            return Lookup::Hit(self.serve_hit(key, entry, HitKind::StaleServed));
                         }
                         _ => {}
                     }
                 }
-            }
 
-            let mut primary_guard: Option<StampedeGuard> = None;
-            if let Some(ref key_ref) = key {
-                match StampedeGuard::acquire_handle(locks.clone(), key_ref.clone()).await {
-                    StampedeHandle::Primary(guard) => {
-                        primary_guard = Some(guard);
-                    }
-                    StampedeHandle::Secondary(lock) => {
-                        if let Some(entry) = stale_entry.clone() {
-                            #[cfg(feature = "metrics")]
-                            counter!("tower_http_cache.stale_served").increment(1);
-                            #[cfg(feature = "admin-api")]
-                            stats.record_stale_hit(key_ref);
-                            #[cfg(feature = "serde")]
-                            if let (Some(ml), Some(t0)) = (&ml_ctx, call_start) {
-                                ml.event(CacheEventType::StaleHit, key_ref.as_str())
-                                    .with_hit(true)
-                                    .with_status(entry.status)
-                                    .with_version(entry.version)
-                                    .with_size(entry.body.len())
-                                    .with_latency(t0.elapsed())
-                                    .log(&ml.config);
-                            }
-                            return Ok(entry.into_response_with_options(accept_gzip, is_head));
-                        }
-
-                        let secondary_guard = lock.lock_owned().await;
-                        drop(secondary_guard);
-
-                        if let Ok(Some(hit)) = backend.get(key_ref).await {
-                            match classify_hit(hit, stale_window, refresh_before) {
-                                HitState::Fresh(entry)
-                                    if is_usable_hit(&entry, auth_check, &accept_encoding) =>
-                                {
-                                    #[cfg(feature = "metrics")]
-                                    counter!("tower_http_cache.hit_after_wait").increment(1);
-                                    #[cfg(feature = "admin-api")]
-                                    stats.record_hit(key_ref);
-                                    #[cfg(feature = "serde")]
-                                    if let (Some(ml), Some(t0)) = (&ml_ctx, call_start) {
-                                        ml.event(CacheEventType::Hit, key_ref.as_str())
-                                            .with_hit(true)
-                                            .with_status(entry.status)
-                                            .with_version(entry.version)
-                                            .with_size(entry.body.len())
-                                            .with_latency(t0.elapsed())
-                                            .log(&ml.config);
-                                    }
-                                    return Ok(
-                                        entry.into_response_with_options(accept_gzip, is_head)
-                                    );
-                                }
-                                HitState::Stale(entry)
-                                    if is_usable_hit(&entry, auth_check, &accept_encoding) =>
-                                {
-                                    #[cfg(feature = "metrics")]
-                                    counter!("tower_http_cache.stale_served").increment(1);
-                                    #[cfg(feature = "admin-api")]
-                                    stats.record_stale_hit(key_ref);
-                                    #[cfg(feature = "serde")]
-                                    if let (Some(ml), Some(t0)) = (&ml_ctx, call_start) {
-                                        ml.event(CacheEventType::StaleHit, key_ref.as_str())
-                                            .with_hit(true)
-                                            .with_status(entry.status)
-                                            .with_version(entry.version)
-                                            .with_size(entry.body.len())
-                                            .with_latency(t0.elapsed())
-                                            .log(&ml.config);
-                                    }
-                                    return Ok(
-                                        entry.into_response_with_options(accept_gzip, is_head)
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        if let StampedeHandle::Primary(guard) =
-                            StampedeGuard::acquire_handle(locks.clone(), key_ref.clone()).await
-                        {
-                            primary_guard = Some(guard);
-                        }
-                    }
+                if let StampedeHandle::Primary(guard) =
+                    StampedeGuard::acquire_handle(self.locks.clone(), key.to_owned()).await
+                {
+                    primary_guard = Some(guard);
                 }
+            }
+        }
 
-                // Double-checked read. The lookup above and this acquisition
-                // are not one atomic step: another caller can take the lock,
-                // fetch, store and release inside that window, so winning the
-                // lock does not mean the key still needs fetching. Without
-                // this, two requests in flight at the same time each hit the
-                // origin -- the stampede the lock exists to prevent. The
-                // waiting branch above re-reads for the same reason. Only a
-                // fresh entry short-circuits; stale or expired still owes the
-                // origin a request.
-                if primary_guard.is_some() {
-                    if let Ok(Some(hit)) = backend.get(key_ref).await {
-                        if let HitState::Fresh(entry) =
-                            classify_hit(hit, stale_window, refresh_before)
-                        {
-                            if is_usable_hit(&entry, auth_check, &accept_encoding) {
-                                #[cfg(feature = "metrics")]
-                                counter!("tower_http_cache.hit_after_lock").increment(1);
-                                #[cfg(feature = "admin-api")]
-                                stats.record_hit(key_ref);
-                                #[cfg(feature = "serde")]
-                                if let (Some(ml), Some(t0)) = (&ml_ctx, call_start) {
-                                    ml.event(CacheEventType::Hit, key_ref.as_str())
-                                        .with_hit(true)
-                                        .with_status(entry.status)
-                                        .with_version(entry.version)
-                                        .with_size(entry.body.len())
-                                        .with_latency(t0.elapsed())
-                                        .log(&ml.config);
-                                }
-                                return Ok(entry.into_response_with_options(accept_gzip, is_head));
-                            }
-                        }
+        // Double-checked read. The lookup above and this acquisition
+        // are not one atomic step: another caller can take the lock,
+        // fetch, store and release inside that window, so winning the
+        // lock does not mean the key still needs fetching. Without
+        // this, two requests in flight at the same time each hit the
+        // origin -- the stampede the lock exists to prevent. The
+        // waiting branch above re-reads for the same reason. Only a
+        // fresh entry short-circuits; stale or expired still owes the
+        // origin a request.
+        if primary_guard.is_some() {
+            if let Ok(Some(hit)) = self.backend.get(key).await {
+                if let HitState::Fresh(entry) = classify_hit(hit, stale_window, refresh_before) {
+                    if self.usable(&entry, request_headers) {
+                        return Lookup::Hit(self.serve_hit(key, entry, HitKind::FreshAfterLock));
                     }
                 }
             }
+        }
 
+        Lookup::Miss(primary_guard)
+    }
+
+    /// Calls the origin, stores the response when admissible, and returns it.
+    async fn fetch_and_store<S, ReqBody, ResBody>(
+        &mut self,
+        inner: S,
+        req: Request<ReqBody>,
+        primary_guard: Option<StampedeGuard>,
+    ) -> Result<Response<SyncBoxBody>, BoxError>
+    where
+        S: Service<Request<ReqBody>, Response = Response<ResBody>> + Send + 'static,
+        S::Future: Send + 'static,
+        S::Error: Into<BoxError> + Send,
+        ReqBody: Send + 'static,
+        ResBody: Body<Data = Bytes> + Send + 'static,
+        ResBody::Error: Into<BoxError> + Send,
+    {
+        #[cfg(feature = "metrics")]
+        counter!("tower_http_cache.miss").increment(1);
+        #[cfg(feature = "admin-api")]
+        if let Some(ref key) = self.key {
+            self.stats.record_miss(key);
+        }
+
+        // The origin call consumes the request; keep its headers so the
+        // stored entry can record the `Vary` secondary key.
+        let request_headers = if self.key.is_some() {
+            req.headers().clone()
+        } else {
+            HeaderMap::new()
+        };
+
+        #[cfg(feature = "metrics")]
+        let start = std::time::Instant::now();
+        let response = inner.oneshot(req).await.map_err(|err| err.into())?;
+        #[cfg(feature = "metrics")]
+        histogram!("tower_http_cache.backend_latency").record(start.elapsed().as_secs_f64());
+
+        let (mut parts, body) = response.into_parts();
+
+        #[cfg(feature = "serde")]
+        if let (Some(ml), Some(t0), Some(miss_key)) =
+            (&self.ml, self.call_start, self.key.as_deref())
+        {
+            ml.event(CacheEventType::Miss, miss_key)
+                .with_hit(false)
+                .with_status(parts.status)
+                .with_version(parts.version)
+                .with_latency(t0.elapsed())
+                .log(&ml.config);
+        }
+
+        let content_type = parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+
+        let content_length = parts
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+
+        let size_hint = body.size_hint();
+
+        let streaming_decision = should_stream(
+            self.policy.streaming_policy(),
+            &size_hint,
+            content_type,
+            content_length,
+        );
+
+        let is_range_request = self.has_range_header;
+        let is_partial_response = is_partial_content(parts.status);
+        let range_handling = self.policy.streaming_policy().range_handling;
+
+        // Range requests and partial responses pass straight through
+        // without buffering when the policy says so.
+        if (is_range_request || is_partial_response) && range_handling == RangeHandling::PassThrough
+        {
             #[cfg(feature = "metrics")]
-            counter!("tower_http_cache.miss").increment(1);
-            #[cfg(feature = "admin-api")]
-            if let Some(ref key_ref) = key {
-                stats.record_miss(key_ref);
-            }
+            counter!("tower_http_cache.range_request_passthrough").increment(1);
 
-            #[cfg(feature = "metrics")]
-            let start = std::time::Instant::now();
-            let service = inner;
-            let response = service.oneshot(req).await.map_err(|err| err.into())?;
-            #[cfg(feature = "metrics")]
-            histogram!("tower_http_cache.backend_latency").record(start.elapsed().as_secs_f64());
-
-            let (mut parts, body) = response.into_parts();
-
-            #[cfg(feature = "serde")]
-            if let (Some(ml), Some(t0), Some(miss_key)) = (&ml_ctx, call_start, key.as_deref()) {
-                ml.event(CacheEventType::Miss, miss_key)
-                    .with_hit(false)
-                    .with_status(parts.status)
-                    .with_version(parts.version)
-                    .with_latency(t0.elapsed())
-                    .log(&ml.config);
-            }
-
-            // NEW: Early streaming decision
-            let content_type = parts
-                .headers
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok());
-
-            let content_length = parts
-                .headers
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok());
-
-            let size_hint = body.size_hint();
-
-            let streaming_decision = should_stream(
-                policy.streaming_policy(),
-                &size_hint,
-                content_type,
-                content_length,
+            #[cfg(feature = "tracing")]
+            tracing::debug!(
+                method = %self.method,
+                uri = %self.uri_for_log(),
+                is_range = is_range_request,
+                is_partial = is_partial_response,
+                "range_request_passthrough"
             );
 
-            // Check for range requests
-            let is_range_request = has_range_header;
-            let is_partial_response = is_partial_content(parts.status);
-            let range_handling = policy.streaming_policy().range_handling;
-
-            // Handle range requests according to policy
-            if (is_range_request || is_partial_response)
-                && range_handling == RangeHandling::PassThrough
-            {
-                #[cfg(feature = "metrics")]
-                counter!("tower_http_cache.range_request_passthrough").increment(1);
-
-                #[cfg(feature = "tracing")]
-                tracing::debug!(
-                    method = %method,
-                    uri = %uri,
-                    is_range = is_range_request,
-                    is_partial = is_partial_response,
-                    "range_request_passthrough"
-                );
-
-                // Stream through without buffering for range requests
-                let boxed_body = SyncBoxBody::from_body(body);
-                drop(primary_guard);
-                return Ok(Response::from_parts(parts, boxed_body));
-            }
-
-            // Check if we should skip caching and pass through
-            if matches!(streaming_decision, StreamingDecision::SkipCache) {
-                // TRUE STREAMING: Pass through without buffering!
-                #[cfg(feature = "metrics")]
-                counter!("tower_http_cache.streaming_passthrough").increment(1);
-
-                #[cfg(feature = "tracing")]
-                tracing::debug!(
-                    method = %method,
-                    uri = %uri,
-                    decision = ?streaming_decision,
-                    content_type = ?content_type,
-                    size = ?extract_size_info(&size_hint, content_length),
-                    "streaming_passthrough"
-                );
-
-                // Box the body and stream it through without collecting
-                let boxed_body = SyncBoxBody::from_body(body);
-                drop(primary_guard);
-                return Ok(Response::from_parts(parts, boxed_body));
-            }
-
-            let streaming = body.size_hint().upper().is_none();
-            if streaming && !policy.allow_streaming_bodies() {
-                #[cfg(feature = "metrics")]
-                counter!("tower_http_cache.streaming_skip").increment(1);
-            }
-
-            let collected = BodyExt::collect(body).await.map_err(|err| err.into())?;
-            let cache_bytes = collected.to_bytes();
-            let mut response_bytes = cache_bytes.clone();
-
-            let should_store = key.is_some()
-                && should_store_response(
-                    &parts.headers,
-                    &policy,
-                    &cache_bytes,
-                    streaming,
-                    is_head,
-                    auth_check,
-                );
-
-            let version = parts.version;
-            let status = parts.status;
-
-            if should_store {
-                if let Some(key_ref) = &key {
-                    if let Some(ttl) = policy.ttl_for(status) {
-                        if !ttl.is_zero() {
-                            if let Some(ref chunk_cache) = chunk_cache {
-                                populate_chunk_cache(
-                                    chunk_cache,
-                                    key_ref,
-                                    &parts,
-                                    &policy,
-                                    &cache_bytes,
-                                    ttl,
-                                );
-                            }
-
-                            let stale_for = policy.stale_while_revalidate();
-                            let (compressed_bytes, headers_to_cache, compressed) =
-                                prepare_cached_payload_and_headers(
-                                    &parts.headers,
-                                    &policy,
-                                    cache_bytes,
-                                );
-                            let stored_size = compressed_bytes.len();
-                            if compressed {
-                                #[cfg(feature = "metrics")]
-                                counter!("tower_http_cache.compressed").increment(1);
-
-                                merge_vary_accept_encoding_header_map(&mut parts.headers);
-                                if accept_gzip {
-                                    parts.headers.insert(
-                                        http::header::CONTENT_ENCODING,
-                                        http::HeaderValue::from_static("gzip"),
-                                    );
-                                    if let Ok(len_val) = http::HeaderValue::from_str(
-                                        &compressed_bytes.len().to_string(),
-                                    ) {
-                                        parts.headers.insert(http::header::CONTENT_LENGTH, len_val);
-                                    }
-                                    tag_gzip_etag_header_map(&mut parts.headers);
-                                    response_bytes = compressed_bytes.clone();
-                                }
-                            }
-                            let entry = CacheEntry::new(
-                                status,
-                                version,
-                                headers_to_cache,
-                                compressed_bytes,
-                            )
-                            .with_compressed(compressed);
-                            // `extract_tags` returns an empty vector unless
-                            // `TagPolicy::enabled` is set, which defaults to
-                            // false -- so this is inert for anyone who has not
-                            // opted in.
-                            let tags = policy.extract_tags(&method, &uri);
-                            let entry = if tags.is_empty() {
-                                entry
-                            } else {
-                                entry.with_tags(tags.clone())
-                            };
-                            if backend
-                                .set(key_ref.clone(), entry, ttl, stale_for)
-                                .await
-                                .is_err()
-                            {
-                                #[cfg(feature = "metrics")]
-                                counter!("tower_http_cache.store_error").increment(1);
-                            } else {
-                                #[cfg(feature = "metrics")]
-                                counter!("tower_http_cache.store").increment(1);
-                                #[cfg(feature = "admin-api")]
-                                stats.record_store(key_ref);
-
-                                #[cfg(feature = "serde")]
-                                if let Some(ref ml) = ml_ctx {
-                                    let mut event = ml
-                                        .event(CacheEventType::Store, key_ref.as_str())
-                                        .with_status(status)
-                                        .with_version(version)
-                                        .with_size(stored_size)
-                                        .with_ttl(ttl);
-                                    if !tags.is_empty() {
-                                        event = event.with_tags(tags);
-                                    }
-                                    event.log(&ml.config);
-                                }
-                                let _ = stored_size;
-
-                                // Store refresh metadata if auto-refresh is enabled
-                                if let (Some(manager), Some(metadata)) =
-                                    (&refresh_manager, refresh_metadata)
-                                {
-                                    manager.store_metadata_with_expiry(
-                                        key_ref.clone(),
-                                        metadata,
-                                        SystemTime::now() + ttl,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                #[cfg(feature = "metrics")]
-                counter!("tower_http_cache.store_skipped").increment(1);
-            }
-
+            let boxed_body = SyncBoxBody::from_body(body);
             drop(primary_guard);
+            return Ok(Response::from_parts(parts, boxed_body));
+        }
 
-            // Box the response body; preserve GET body length on HEAD when upstream omitted it.
-            if is_head && !parts.headers.contains_key(http::header::CONTENT_LENGTH) {
-                if let Ok(len_val) = http::HeaderValue::from_str(&response_bytes.len().to_string())
+        // Bodies the streaming policy excludes are streamed through
+        // without collecting them.
+        if matches!(streaming_decision, StreamingDecision::SkipCache) {
+            #[cfg(feature = "metrics")]
+            counter!("tower_http_cache.streaming_passthrough").increment(1);
+
+            #[cfg(feature = "tracing")]
+            tracing::debug!(
+                method = %self.method,
+                uri = %self.uri_for_log(),
+                decision = ?streaming_decision,
+                content_type = ?content_type,
+                size = ?extract_size_info(&size_hint, content_length),
+                "streaming_passthrough"
+            );
+
+            let boxed_body = SyncBoxBody::from_body(body);
+            drop(primary_guard);
+            return Ok(Response::from_parts(parts, boxed_body));
+        }
+
+        let streaming = body.size_hint().upper().is_none();
+        if streaming && !self.policy.allow_streaming_bodies() {
+            #[cfg(feature = "metrics")]
+            counter!("tower_http_cache.streaming_skip").increment(1);
+        }
+
+        let collected = BodyExt::collect(body).await.map_err(|err| err.into())?;
+        let cache_bytes = collected.to_bytes();
+        let mut response_bytes = cache_bytes.clone();
+
+        if let Some(ttl) = self.admit(&parts, &cache_bytes, streaming).await {
+            self.store(
+                &mut parts,
+                cache_bytes,
+                &request_headers,
+                &mut response_bytes,
+                ttl,
+            )
+            .await;
+        }
+
+        drop(primary_guard);
+
+        // Box the response body; preserve GET body length on HEAD when upstream omitted it.
+        if self.is_head && !parts.headers.contains_key(http::header::CONTENT_LENGTH) {
+            if let Ok(len_val) = http::HeaderValue::from_str(&response_bytes.len().to_string()) {
+                parts.headers.insert(http::header::CONTENT_LENGTH, len_val);
+            }
+        }
+        let full_body = Full::from(if self.is_head {
+            Bytes::new()
+        } else {
+            response_bytes
+        });
+        let boxed_body = SyncBoxBody::new(full_body.map_err(Into::into).boxed());
+        Ok(Response::from_parts(parts, boxed_body))
+    }
+
+    /// Admission stage: returns the TTL to store the response with, or `None`
+    /// if it must not be stored. Scoped responses must pass the scoped rules
+    /// (see [`crate::admission`]) and a version check, so a fill fetched
+    /// before an advance is never published under the old versions.
+    async fn admit(
+        &mut self,
+        parts: &http::response::Parts,
+        cache_bytes: &Bytes,
+        streaming: bool,
+    ) -> Option<Duration> {
+        // Only a resolved scoped request has a fill (and a key).
+        if let (Some(fill), Some(runtime)) = (self.fill.take(), self.scoped.clone()) {
+            return match crate::admission::admit_scoped(
+                parts,
+                &fill.key,
+                runtime.admission.as_ref(),
+                &self.policy,
+                cache_bytes.len(),
+                streaming,
+                self.is_head,
+            ) {
+                Ok(ttl) => self.fill_is_current(&fill.snapshot).await.then_some(ttl),
+                Err(reason) => {
+                    #[cfg(feature = "metrics")]
+                    {
+                        counter!("tower_http_cache.scoped.admission_rejected", "reason" => reason)
+                            .increment(1);
+                        counter!("tower_http_cache.store_skipped").increment(1);
+                    }
+                    #[cfg(feature = "tracing")]
+                    tracing::debug!(reason, "scoped_admission_rejected");
+                    let _ = reason;
+                    None
+                }
+            };
+        }
+        if self.key.is_none()
+            || !should_store_response(
+                &parts.headers,
+                &self.policy,
+                cache_bytes,
+                streaming,
+                self.is_head,
+                self.auth_check,
+            )
+        {
+            #[cfg(feature = "metrics")]
+            counter!("tower_http_cache.store_skipped").increment(1);
+            return None;
+        }
+        self.policy
+            .ttl_for(parts.status)
+            .filter(|ttl| !ttl.is_zero())
+    }
+
+    /// Guarded fill: whether the versions a scoped response was fetched
+    /// under are still current. Anything but a definite yes discards it.
+    async fn fill_is_current(&self, snapshot: &VersionSnapshot) -> bool {
+        let Some(runtime) = &self.scoped else {
+            return false;
+        };
+        #[cfg(feature = "metrics")]
+        let started = std::time::Instant::now();
+        let check =
+            tokio::time::timeout(runtime.timeout, runtime.provider.is_current_dyn(snapshot)).await;
+        #[cfg(feature = "metrics")]
+        histogram!("tower_http_cache.version_provider.check_seconds")
+            .record(started.elapsed().as_secs_f64());
+        let reason = match check {
+            Ok(Ok(true)) => return true,
+            Ok(Ok(false)) => "superseded",
+            Ok(Err(_)) => {
+                record_provider_error("check", "error");
+                "version_error"
+            }
+            Err(_elapsed) => {
+                record_provider_error("check", "timeout");
+                "version_timeout"
+            }
+        };
+        #[cfg(feature = "metrics")]
+        counter!("tower_http_cache.scoped.fill_discarded", "reason" => reason).increment(1);
+        #[cfg(feature = "tracing")]
+        tracing::debug!(reason, "scoped_fill_discarded");
+        let _ = reason;
+        false
+    }
+
+    /// Stores an admitted response. When the layer compresses the stored
+    /// payload and the client accepts gzip, the live response is switched to
+    /// the compressed bytes as well.
+    async fn store(
+        &mut self,
+        parts: &mut http::response::Parts,
+        cache_bytes: Bytes,
+        request_headers: &HeaderMap,
+        response_bytes: &mut Bytes,
+        ttl: Duration,
+    ) {
+        let Some(key) = self.key.clone() else {
+            return;
+        };
+
+        if let Some(ref chunk_cache) = self.chunk_cache {
+            populate_chunk_cache(
+                chunk_cache,
+                &key,
+                parts,
+                request_headers,
+                &self.policy,
+                &cache_bytes,
+                ttl,
+            );
+        }
+
+        let status = parts.status;
+        let version = parts.version;
+        let stale_for = self.policy.stale_while_revalidate();
+        let (compressed_bytes, headers_to_cache, compressed) = prepare_cached_payload_and_headers(
+            &parts.headers,
+            request_headers,
+            &self.policy,
+            cache_bytes,
+        );
+        let stored_size = compressed_bytes.len();
+        if compressed {
+            #[cfg(feature = "metrics")]
+            counter!("tower_http_cache.compressed").increment(1);
+
+            merge_vary_accept_encoding_header_map(&mut parts.headers);
+            if self.accept_gzip {
+                parts.headers.insert(
+                    http::header::CONTENT_ENCODING,
+                    http::HeaderValue::from_static("gzip"),
+                );
+                if let Ok(len_val) =
+                    http::HeaderValue::from_str(&compressed_bytes.len().to_string())
                 {
                     parts.headers.insert(http::header::CONTENT_LENGTH, len_val);
                 }
+                tag_gzip_etag_header_map(&mut parts.headers);
+                *response_bytes = compressed_bytes.clone();
             }
-            let full_body = Full::from(if is_head {
-                Bytes::new()
-            } else {
-                response_bytes
-            });
-            let boxed_body = SyncBoxBody::new(full_body.map_err(Into::into).boxed());
-            Ok(Response::from_parts(parts, boxed_body))
-        })
+        }
+        let entry = CacheEntry::new(status, version, headers_to_cache, compressed_bytes)
+            .with_compressed(compressed);
+        // `extract_tags` returns an empty vector unless `TagPolicy::enabled`
+        // is set, which defaults to false -- so this is inert for anyone who
+        // has not opted in.
+        // Scoped entries are reached only through their versions, never by
+        // tag.
+        let tags = if self.scoped_request {
+            Vec::new()
+        } else {
+            self.policy.extract_tags(&self.method, &self.uri)
+        };
+        let entry = if tags.is_empty() {
+            entry
+        } else {
+            entry.with_tags(tags.clone())
+        };
+        if self
+            .backend
+            .set(key.clone(), entry, ttl, stale_for)
+            .await
+            .is_err()
+        {
+            #[cfg(feature = "metrics")]
+            counter!("tower_http_cache.store_error").increment(1);
+        } else {
+            #[cfg(feature = "metrics")]
+            counter!("tower_http_cache.store").increment(1);
+            #[cfg(feature = "admin-api")]
+            self.stats.record_store(&key);
+
+            #[cfg(feature = "serde")]
+            if let Some(ref ml) = self.ml {
+                let mut event = ml
+                    .event(CacheEventType::Store, key.as_str())
+                    .with_status(status)
+                    .with_version(version)
+                    .with_size(stored_size)
+                    .with_ttl(ttl);
+                if !tags.is_empty() {
+                    event = event.with_tags(tags);
+                }
+                event.log(&ml.config);
+            }
+            let _ = (stored_size, status, version);
+
+            if let (Some(manager), Some(metadata)) =
+                (&self.refresh_manager, self.refresh_metadata.take())
+            {
+                manager.store_metadata_with_expiry(key, metadata, SystemTime::now() + ttl);
+            }
+        }
     }
 }
 
@@ -1495,7 +2021,24 @@ enum HitState {
     Expired,
 }
 
-fn cache_control_disallows(headers: &HeaderMap) -> bool {
+/// Counts a failed version-provider call by operation and kind.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+fn record_provider_error(op: &'static str, kind: &'static str) {
+    #[cfg(feature = "metrics")]
+    counter!("tower_http_cache.version_provider.error", "op" => op, "kind" => kind).increment(1);
+}
+
+/// A cache key as logs may show it: scoped keys are cut to the first eight
+/// characters of their digest.
+#[cfg(feature = "tracing")]
+fn key_for_log(key: &str) -> &str {
+    match key.strip_prefix(SCOPED_KEY_PREFIX) {
+        Some(digest) => &key[..SCOPED_KEY_PREFIX.len() + digest.len().min(8)],
+        None => key,
+    }
+}
+
+pub(crate) fn cache_control_disallows(headers: &HeaderMap) -> bool {
     headers
         .get_all(CACHE_CONTROL)
         .iter()
@@ -1588,6 +2131,7 @@ fn populate_chunk_cache(
     chunk_cache: &ChunkCache,
     key: &str,
     parts: &http::response::Parts,
+    request_headers: &HeaderMap,
     policy: &CachePolicy,
     cache_bytes: &Bytes,
     ttl: Duration,
@@ -1602,7 +2146,7 @@ fn populate_chunk_cache(
 
     #[cfg(feature = "tracing")]
     tracing::debug!(
-        key = %key,
+        key = key_for_log(key),
         size = cache_bytes.len(),
         chunk_size = streaming_policy.chunk_size,
         "populating_chunk_cache"
@@ -1610,7 +2154,8 @@ fn populate_chunk_cache(
 
     let mut cached_headers = policy.headers_to_cache(&parts.headers);
     preserve_upstream_encoding_headers(&mut cached_headers, &parts.headers);
-    preserve_auth_vary_header(&mut cached_headers, &parts.headers);
+    preserve_header_if_missing(&mut cached_headers, &parts.headers, http::header::VARY);
+    crate::vary::record(&mut cached_headers, request_headers);
 
     let metadata = ChunkMetadata {
         total_size: cache_bytes.len() as u64,
@@ -1652,7 +2197,11 @@ fn populate_chunk_cache(
     counter!("tower_http_cache.chunk_cache_stored").increment(1);
 
     #[cfg(feature = "tracing")]
-    tracing::debug!(key = %key, chunks = chunk_count, "chunk_cache_populated");
+    tracing::debug!(
+        key = key_for_log(key),
+        chunks = chunk_count,
+        "chunk_cache_populated"
+    );
     let _ = chunk_count;
 }
 
@@ -1664,6 +2213,15 @@ struct SharedAuthCheck {
 }
 
 impl SharedAuthCheck {
+    /// Scoped requests: the key policy has already partitioned callers.
+    fn scoped() -> Self {
+        Self {
+            requires_shared_public: false,
+            has_non_bypass_cookie: false,
+            has_authorization: false,
+        }
+    }
+
     fn from_request(
         has_authorization: bool,
         has_cookie: bool,
@@ -1709,11 +2267,14 @@ fn is_usable_hit(
     entry: &CacheEntry,
     auth_check: SharedAuthCheck,
     accept_encoding: &AcceptEncoding,
+    request_headers: &HeaderMap,
 ) -> bool {
     let auth_and_vary_ok = cached_entry_allows_auth_and_vary(&entry.headers, auth_check);
     let encoding_ok =
         entry.compressed || upstream_encoding_accepted(&entry.headers, accept_encoding);
-    auth_and_vary_ok && encoding_ok
+    auth_and_vary_ok
+        && encoding_ok
+        && crate::vary::entry_matches_request(&entry.headers, request_headers)
 }
 
 fn vary_str_blocks_request(value: &str, auth_check: SharedAuthCheck) -> bool {
@@ -1751,24 +2312,6 @@ fn cached_entry_allows_auth_and_vary(
 ) -> bool {
     let auth_ok = !auth_check.requires_shared_public || cached_entry_allows_shared_auth(headers);
     auth_ok && cached_entry_vary_allows_request(headers, auth_check)
-}
-
-fn vary_str_mentions_shared_auth(value: &str) -> bool {
-    value.split(',').map(str::trim).any(|tok| {
-        tok == "*"
-            || tok.eq_ignore_ascii_case("cookie")
-            || tok.eq_ignore_ascii_case("authorization")
-    })
-}
-
-fn preserve_auth_vary_header(cached_headers: &mut Vec<(String, Vec<u8>)>, source: &HeaderMap) {
-    let mentions_auth_vary = source
-        .get_all(http::header::VARY)
-        .iter()
-        .any(|v| v.to_str().map_or(true, vary_str_mentions_shared_auth));
-    if mentions_auth_vary {
-        preserve_header_if_missing(cached_headers, source, http::header::VARY);
-    }
 }
 
 fn cache_control_allows_shared_auth_str(value: &str) -> bool {
@@ -1985,16 +2528,20 @@ fn preserve_upstream_encoding_headers(
 
 fn prepare_cached_payload_and_headers(
     headers: &HeaderMap,
+    request_headers: &HeaderMap,
     policy: &CachePolicy,
     raw_bytes: Bytes,
 ) -> (Bytes, Vec<(String, Vec<u8>)>, bool) {
     let mut cached_headers = policy.headers_to_cache(headers);
-    preserve_auth_vary_header(&mut cached_headers, headers);
+    // `Vary` is kept even when `header_allowlist` omits it: hits must still
+    // match it, and downstream caches must still see it.
+    preserve_header_if_missing(&mut cached_headers, headers, http::header::VARY);
 
     // Never double-compress upstream payloads that already carry Content-Encoding,
-    // and preserve Content-Encoding / Vary even when header_allowlist omits them.
+    // and preserve Content-Encoding even when header_allowlist omits it.
     if headers.contains_key(http::header::CONTENT_ENCODING) {
         preserve_upstream_encoding_headers(&mut cached_headers, headers);
+        crate::vary::record(&mut cached_headers, request_headers);
         return (raw_bytes, cached_headers, false);
     }
 
@@ -2021,6 +2568,7 @@ fn prepare_cached_payload_and_headers(
         merge_vary_accept_encoding_vec(&mut cached_headers);
     }
 
+    crate::vary::record(&mut cached_headers, request_headers);
     (stored_bytes, cached_headers, compressed)
 }
 

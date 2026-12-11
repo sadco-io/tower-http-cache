@@ -16,12 +16,13 @@ Tower middleware for HTTP response caching with pluggable storage backends (in-m
 - 🔄 **Auto-refresh**: proactively refreshes frequently-accessed cache entries before expiration.
 - 🎬 **Chunk Caching**: memory-efficient caching for large files with range request support.
 - 🏷️ **Cache Tags**: group and invalidate related cache entries together.
+- 🔐 **Scoped caching**: cache authenticated responses under keys derived from verified request context and version-checked dependencies; invalidate across replicas by advancing a revision.
 - 🎯 **Multi-Tier**: hybrid L1/L2 caching for optimal performance and capacity.
 - 📊 **Admin API**: REST endpoints for cache introspection and management.
 - 🤖 **ML-Ready Logging**: structured logs with request correlation for ML training.
 - 📦 **Pluggable storage**: in-memory (Moka) and Redis backends.
 - 📏 **Policy guards**: min/max body size, cache-control respect/override, custom method/status filters.
-- 🧰 **Custom keys**: built-in extractors (path, path+query) plus custom closures.
+- 🧰 **Custom keys**: built-in extractors (path, path+query), custom closures, and request-level `KeyPolicy`s that see headers and request extensions.
 - 📉 **Observability hooks**: optional metrics counters and tracing spans.
 
 ---
@@ -30,13 +31,13 @@ Tower middleware for HTTP response caching with pluggable storage backends (in-m
 
 ```toml
 [dependencies]
-tower-http-cache = "0.8"
+tower-http-cache = "0.9"
 
 # Enable Redis support if required
-tower-http-cache = { version = "0.8", features = ["redis-backend"] }
+tower-http-cache = { version = "0.9", features = ["redis-backend"] }
 
 # With framework-agnostic admin API support
-tower-http-cache = { version = "0.8", features = ["admin-api"] }
+tower-http-cache = { version = "0.9", features = ["admin-api"] }
 ```
 
 ---
@@ -222,6 +223,107 @@ a `CacheRead` from Redis carries the tags its entry was stored with. `TagIndex`
 is also process-local, so invalidating a tag clears only the calling process's
 index.
 
+### Scoped Caching for Authenticated Responses
+
+The default cache is shared: it keys responses by path and query, and it never
+shares a response to a request carrying credentials unless the response allows
+it. Scoped caching caches responses to authenticated requests. It keys them by
+what your authentication layer verified, and invalidates them on every replica
+by advancing a version instead of deleting entries.
+
+A `KeyPolicy` returns `CacheDecision::Scoped(ScopedKey)`, which names:
+
+- one **group**, such as a tenant;
+- an **application key**, which captures the route, the representation and who
+  may see the response (for example a permission set);
+- the **scopes** the response depends on: records, lists, permission sets.
+
+For every scoped request, the layer reads the group's epoch and the current
+revision of each scope from a `VersionProvider`. It stores the response under a
+SHA-256 digest of all of them. When a write advances a scope, every reader
+derives a new key. Old entries become unreachable at once and expire on their
+own, with no notification and no scan.
+
+```rust
+use std::time::Duration;
+use tower_http_cache::prelude::*;
+
+/// Inserted by your authentication middleware after it verifies the caller.
+#[derive(Clone)]
+struct Caller {
+    tenant: String,
+    permission_set: String,
+}
+
+impl ScopedRequest for Caller {
+    fn cache_decision(&self, request: &http::request::Parts) -> CacheDecision {
+        let path = request.uri.path();
+        CacheDecision::scoped(
+            ScopedKey::new(self.tenant.as_str(), format!("{path}|{}", self.permission_set))
+                .scope(format!("record:{path}"))
+                .scope(format!("permissions:{}", self.permission_set)),
+        )
+    }
+}
+
+let provider = LocalVersionProvider::new(); // one process; see below for replicas
+let invalidation = InvalidationHandle::new(provider.clone());
+let epoch = invalidation.rotate_epoch(&GroupId::from("tenant-1"), None).await?;
+
+let cache = CacheLayer::builder(InMemoryBackend::new(10_000))
+    .ttl(Duration::from_secs(300))
+    .scoped(from_extension::<Caller>(), provider)
+    .try_build()?;
+
+// A handler opts a response in once it has decided the response may be shared:
+response.extensions_mut().insert(CacheEligible);
+
+// After the transaction that changed order 7 (revision 4211) commits:
+invalidation
+    .advance(&AdvanceBatch::new("tenant-1", epoch).scope("record:/orders/7", Revision(4_211)))
+    .await?;
+```
+
+- **Layer order**, from the outside in: authentication, then authorization *as a
+  layer* (a check in the handler is skipped on hits), then any layer that adapts
+  responses for clients, then `CacheLayer`, then the handler. With
+  `from_extension`, a cache layer placed before authentication bypasses instead
+  of sharing responses.
+- **Storage rules:**
+  - A response is stored only if it carries `CacheEligible`.
+    `response_admission` can replace this rule; the others below are fixed.
+  - Its status must be 200, 203 or 204.
+  - It must not be marked `no-store`, `no-cache` or `private`.
+  - It must have no `Set-Cookie`, and no `Vary` on `*`, `Cookie` or
+    `Authorization`.
+  - Its TTL is capped by `s-maxage` (or `max-age`).
+- **Failures fail closed:**
+  - If the version read errors, times out (`version_timeout`, default 500 ms)
+    or answers `Unverified`, the request bypasses the cache. The inner service
+    receives a `CacheBypassed` request extension.
+  - A response fetched under versions that changed before it completed is
+    returned to its caller but not stored.
+  - A `BypassCache` request extension skips the cache entirely, for example
+    while a write is pending.
+- **Replicas:** `LocalVersionProvider` is process-local. Replicas that share
+  entries (for example through Redis) need a provider backed by a shared,
+  durable store. See [docs/version-provider.md](docs/version-provider.md) for a
+  reference relational implementation. The `conformance` feature provides
+  checks of the provider invariants, and a fault injector for testing your
+  application.
+- **Observability:**
+  - With `metrics`, the layer records:
+    - `tower_http_cache.decision{outcome, reason}`
+    - `version_provider.read_seconds` and `version_provider.check_seconds`
+      histograms
+    - `version_provider.error{op, kind}` and `version_provider.unverified{reason}`
+    - `scoped.admission_rejected{reason}` and `scoped.fill_discarded{reason}`
+    - `invalidation.outcome{result}` and `invalidation.delay_seconds`
+  - Scoped requests never log their URI, and their keys appear only as an
+    8-character digest prefix.
+
+[`examples/axum_scoped.rs`](examples/axum_scoped.rs) wires the whole stack.
+
 ### Multi-Tier Caching
 
 Combine fast in-memory cache with larger distributed storage:
@@ -279,7 +381,7 @@ Enable framework-agnostic cache introspection and management handlers (no Axum d
 
 When `AdminConfig::enabled` is `false`, **do not mount the admin routes (including `handle_health`) at all**, and map `AdminError::Disabled` to a bare `404` response so disabled endpoints are not advertised. Include a `WWW-Authenticate: Bearer` header on `401` responses (RFC 9110).
 
-The Axum wiring snippet below requires these dependencies alongside `tower-http-cache = { version = "0.8", features = ["admin-api"] }`:
+The Axum wiring snippet below requires these dependencies alongside `tower-http-cache = { version = "0.9", features = ["admin-api"] }`:
 
 ```toml
 [dependencies]
@@ -434,7 +536,11 @@ let cache_layer = CacheLayer::builder(backend)
 | `stale_while_revalidate` | serve stale data while a refresh is in progress |
 | `refresh_before` | proactively refresh the cache shortly before expiry |
 | `auto_refresh` | automatically refresh frequently-accessed entries (requires non-zero `refresh_before`) |
-| `cookie_policy` | configure how `Cookie` request headers interact with the cache (`Bypass`, `RequirePublic`, `Ignore`); `Vary` headers beyond `Accept-Encoding` are not part of the cache key, and `Vary: *` responses are never stored or served |
+| `cookie_policy` | configure how `Cookie` request headers interact with the cache (`Bypass`, `RequirePublic`, `Ignore`). Other `Vary` request headers are matched per request against a digest stored with the entry, and `Vary: *` responses are never stored or served |
+| `key_policy` | decide per request, from method, URI, headers and extensions, whether to use the cache and under which key |
+| `scoped` / `version_timeout` / `scoped_namespace` | enable version-checked scoped keys with a `VersionProvider` |
+| `response_admission` | replace the eligibility rule for storing scoped responses (default: requires `CacheEligible`) |
+| `coalesce_timeout` | bound how long a request waits for another request's fill of the same key (scoped requests: 5 s by default) |
 | `tag_policy` | configure cache tags and invalidation groups |
 | `multi_tier` | enable multi-tier caching with L1/L2 backends |
 | `ml_logging` | enable ML-ready structured logging |
@@ -492,6 +598,10 @@ re-measured.
 
 Full raw output, including outlier analysis, is captured in [`initial_benchmark.md`](initial_benchmark.md).
 
+`benches/scoped_latency.rs` compares warm-hit latency of shared and scoped keys,
+with and without an injected version-provider delay:
+`cargo bench --bench scoped_latency --features conformance`.
+
 ---
 
 ## Testing & Tooling
@@ -501,7 +611,7 @@ Full raw output, including outlier analysis, is captured in [`initial_benchmark.
 cargo test
 
 # Redis integration tests
-REDIS_URL=redis://127.0.0.1:6379/ cargo test --features redis-backend --tests redis_example
+REDIS_URL=redis://127.0.0.1:6379/ cargo test --all-features --test redis_example --test scoped_redis
 
 # Redis smoke test (launches example service, verifies cache hit/miss behaviour)
 docker compose -f docker-compose.redis.yml up -d redis
@@ -511,6 +621,7 @@ docker compose -f docker-compose.redis.yml down
 # Examples
 ADMIN_TOKEN=replace-with-strong-token cargo run --example axum_admin --features admin-api
 cargo run --example axum_redis --features redis-backend
+cargo run --example axum_scoped
 cargo run --example chunk_cache_demo
 cargo run --example redis_smoke --features redis-backend
 cargo run --example v0_3_features --features admin-api
@@ -529,6 +640,26 @@ cargo run --example v0_3_features --features admin-api
 | `compression` | Adds optional gzip compression for cached payloads | ✗ |
 | `metrics` | Emits `metrics` counters (hit/miss/store/etc.) | ✗ |
 | `tracing` | Adds tracing spans around cache operations | ✗ |
+| `conformance` | `conformance::check_provider` and `FaultInjector`, for testing `VersionProvider` implementations and the applications that use them | ✗ |
+
+---
+
+## Upgrading from 0.8.x to 0.9.0
+
+0.9.0 adds scoped caching and request-level key policies. Existing
+configurations keep their keys and storage rules, with these differences:
+
+- **`Vary` is honored per request.** A stored response whose `Vary` names
+  request headers other than `Accept-Encoding`, `Cookie` and `Authorization` is
+  reused only for requests with the same values for those headers. Entries
+  written by 0.8 that vary on such headers carry no digest of those values, so
+  they are refetched once instead of served.
+- **`Vary` is always stored** with an entry, even when `header_allowlist` omits
+  it.
+- **New metric:** with `metrics`, every request increments
+  `tower_http_cache.decision{outcome, reason}` once.
+- **Shared keys may not start with `thc:scoped:`.** That prefix is reserved for
+  scoped entries; a shared key using it bypasses the cache.
 
 ---
 
