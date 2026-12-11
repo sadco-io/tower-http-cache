@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-10
+
 ### Security
 
 - A stored response whose `Vary` names request headers other than `Accept-Encoding`, `Cookie` and `Authorization` is now reused only for requests whose values for those headers match the request that produced it (RFC 9111 §4.1). Previously such responses were keyed by path and query alone. A response that varied on `Accept-Language`, or on an application header that identifies the caller, could therefore be served to a request with different values.
@@ -15,6 +17,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Vary` is always stored with an entry, even when `header_allowlist` omits it, so hits keep it for downstream caches.
 - Entries that vary on such headers record a digest of the varying request values in an internal `:thc-vary-digest` pseudo-header. The values themselves are never stored. A name starting with `:` is not a valid HTTP field name, so the pseudo-header is never emitted. Custom codecs persist it like any other header. An entry written by an earlier version that varies on such headers has no digest, so it is refetched once instead of served.
+- Shared keys starting with `thc:scoped:` bypass the cache. The prefix is reserved for scoped entries, so a key extractor can never address one.
+- With the `metrics` feature, every request increments `tower_http_cache.decision{outcome, reason}` once.
+
+### Added
+
+Scoped caching, for responses to authenticated requests. Scoped responses are keyed by verified request context and by versions an application advances on writes. See the README's "Scoped Caching" section, the threat model in `SECURITY.md` and `docs/version-provider.md`.
+
+- **Request-level key policies (`key` module).**
+  - `KeyPolicy` decides from `http::request::Parts`, including headers and extensions, whether to use the cache: `CacheDecision::Shared { key }`, `Scoped(ScopedKey)` or `Bypass(BypassReason)`.
+  - `KeyExtractor` implements it and stays the default. Set a policy with `CacheLayerBuilder::key_policy`.
+  - `ScopedRequest` and `from_extension::<T>()` build a policy from an extension that authentication inserted. A request without the extension bypasses.
+  - `BypassCache` (request extension) skips the cache. `CacheBypassed` (request extension, set by the layer) tells the inner service that a scoped request bypassed because its versions could not be verified.
+- **Versions (`version` module).**
+  - `VersionProvider` reads a group's epoch and scope revisions (`VersionRead::Current(VersionSnapshot)` or `Unverified`), checks a snapshot is still current, applies `AdvanceBatch`es and rotates epochs by compare-and-set. The module docs state the invariants every provider must keep.
+  - `LocalVersionProvider` is a process-local implementation.
+  - `CacheLayerBuilder::scoped(policy, provider)`, `version_timeout` (default 500 ms) and `scoped_namespace` enable scoped keys.
+  - A scoped storage key is `thc:scoped:` plus a SHA-256 digest of the namespace, application key, group, epoch and each scope's revision. Advancing a revision or rotating an epoch makes older entries unreachable on every replica that reads the same provider.
+  - A fill is stored only if `is_current` confirms its snapshot after the response is produced. Provider errors, timeouts and `Unverified` reads bypass the cache.
+- **Admission (`admission` module).**
+  - Scoped responses are stored only when all of these hold:
+    - the response carries `CacheEligible` and no `CacheIneligible`;
+    - its status is 200, 203 or 204;
+    - it has no `no-store`, `no-cache`, `private` or `Pragma: no-cache`, and no `Set-Cookie`;
+    - its `Vary` names neither `*`, `Cookie` nor `Authorization`;
+    - the request is not `HEAD`.
+  - The TTL is capped by `s-maxage`, or else `max-age`.
+  - `ResponseAdmission` (`CacheLayerBuilder::response_admission`) replaces the `CacheEligible` rule. The default is `RequireEligible`.
+- **Invalidation (`invalidation` module).** `InvalidationHandle` validates batches (`EmptyBatch`, `BatchTooLarge`, at most 1024 scopes by default), publishes `advance`, and rotates epochs, reporting a lost race as `EpochConflict`.
+- **`conformance` feature.**
+  - `conformance::check_provider` runs eight checks of the provider invariants against any `VersionProvider`.
+  - `FaultInjector` makes reads error, answer `Unverified` or slow down, for testing an application's fallback paths.
+- **Bounded coalescing.**
+  - `CacheLayerBuilder::coalesce_timeout` bounds how long a request waits for another request's in-flight fill of the same key. Past it, the request calls the inner service itself.
+  - Scoped requests wait at most 5 s by default; shared requests keep the unbounded wait unless it is set.
+  - A `CoalesceDeadline` request extension tightens the bound per request.
+- **`CacheLayerBuilder::try_build`** returns a `BuildError` for scoped caching combined with auto-refresh, or for a `response_admission` without a version provider. `build()` accepts both. Under `tracing` it logs a warning for the first, because auto-refresh never applies to scoped requests.
+- **Metrics** (`metrics` feature):
+  - `tower_http_cache.decision{outcome, reason}`
+  - `version_provider.read_seconds` and `version_provider.check_seconds` histograms
+  - `version_provider.error{op, kind}` and `version_provider.unverified{reason}`
+  - `scoped.admission_rejected{reason}` and `scoped.fill_discarded{reason}`
+  - `invalidation.outcome{result}`, `invalidation.delay_seconds` and `invalidation.epoch_rotated`
+  - `coalesce_timeout`
+
+  All labels are static strings.
+- **Redaction.** Scoped requests never log their URI, and log their keys only as an 8-character digest prefix. They emit no ML log events, are not tag-indexed and are never auto-refreshed.
+- **Docs, examples and benches.**
+  - `docs/version-provider.md`: a reference relational provider, its failure modes and latency.
+  - `examples/axum_scoped.rs`: a full authenticated stack.
+  - `benches/scoped_latency.rs`: warm-hit latency of shared and scoped keys.
+  - `tests/scoped_redis.rs`: scoped entries shared through Redis.
 
 ## [0.8.1] - 2026-12-10
 
@@ -975,7 +1028,8 @@ All v0.3.0 features are opt-in and backward compatible:
 - Benchmark suite with Criterion
 - Examples for Axum and Redis integration
 
-[Unreleased]: https://github.com/sadco-io/tower-http-cache/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/sadco-io/tower-http-cache/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/sadco-io/tower-http-cache/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/sadco-io/tower-http-cache/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/sadco-io/tower-http-cache/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/sadco-io/tower-http-cache/compare/v0.6.1...v0.7.0
