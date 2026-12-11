@@ -27,7 +27,9 @@ use crate::backend::memory::InMemoryBackend;
 use crate::backend::{CacheBackend, CacheEntry, CacheRead};
 use crate::chunks::{ChunkCache, ChunkMetadata, ChunkedEntry};
 use crate::error::BuildError;
-use crate::key::{BypassCache, BypassReason, CacheBypassed, CacheDecision, KeyPolicy, ScopedKey};
+use crate::key::{
+    BypassCache, BypassReason, CacheBypassed, CacheDecision, CoalesceDeadline, KeyPolicy, ScopedKey,
+};
 #[cfg(feature = "serde")]
 use crate::logging::{CacheEvent, CacheEventType, MLLoggingConfig};
 #[cfg(feature = "compression")]
@@ -130,9 +132,13 @@ pub struct CacheLayer<B> {
     refresh_shutdown: Option<Arc<RefreshShutdownGuard>>,
     chunk_cache: Option<Arc<ChunkCache>>,
     scoped: Option<Arc<ScopedRuntime>>,
+    coalesce_timeout: Option<Duration>,
     #[cfg(feature = "admin-api")]
     stats: Arc<GlobalStats>,
 }
+
+/// How long a scoped request waits for another request's fill by default.
+const DEFAULT_SCOPED_COALESCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the layer waits for the version provider by default.
 const DEFAULT_VERSION_TIMEOUT: Duration = Duration::from_millis(500);
@@ -254,6 +260,7 @@ pub struct CacheLayerBuilder<B> {
     response_admission: Option<Arc<dyn ResponseAdmission>>,
     scoped_namespace: String,
     version_timeout: Duration,
+    coalesce_timeout: Option<Duration>,
     #[cfg(feature = "admin-api")]
     stats: Option<Arc<GlobalStats>>,
 }
@@ -272,6 +279,7 @@ where
             response_admission: None,
             scoped_namespace: String::new(),
             version_timeout: DEFAULT_VERSION_TIMEOUT,
+            coalesce_timeout: None,
             #[cfg(feature = "admin-api")]
             stats: None,
         }
@@ -396,6 +404,16 @@ where
         self
     }
 
+    /// Bounds how long a request waits for another request's in-flight fill
+    /// of the same key before calling the inner service itself. Without it,
+    /// shared requests wait as long as the fill takes and scoped requests wait
+    /// at most 5 s. A [`CoalesceDeadline`] request extension can shorten the
+    /// wait per request.
+    pub fn coalesce_timeout(mut self, timeout: Duration) -> Self {
+        self.coalesce_timeout = Some(timeout);
+        self
+    }
+
     /// Separates the scoped entries of layers that share a backend and a
     /// version provider but must not share entries (default: empty).
     pub fn scoped_namespace(mut self, namespace: impl Into<String>) -> Self {
@@ -516,6 +534,7 @@ where
             refresh_shutdown,
             chunk_cache,
             scoped,
+            coalesce_timeout: self.coalesce_timeout,
             #[cfg(feature = "admin-api")]
             stats: self.stats.unwrap_or_else(|| Arc::new(GlobalStats::new())),
         }
@@ -768,6 +787,7 @@ where
             refresh_shutdown: self.refresh_shutdown.clone(),
             chunk_cache: self.chunk_cache.clone(),
             scoped: self.scoped.clone(),
+            coalesce_timeout: self.coalesce_timeout,
             #[cfg(feature = "admin-api")]
             stats: self.stats.clone(),
         }
@@ -786,6 +806,7 @@ pub struct CacheService<S, B> {
     refresh_shutdown: Option<Arc<RefreshShutdownGuard>>,
     chunk_cache: Option<Arc<ChunkCache>>,
     scoped: Option<Arc<ScopedRuntime>>,
+    coalesce_timeout: Option<Duration>,
     #[cfg(feature = "admin-api")]
     stats: Arc<GlobalStats>,
 }
@@ -1019,25 +1040,30 @@ impl<S, B> CacheService<S, B> {
     /// Stage 1: decides whether this request may use the cache, and how.
     /// Runs synchronously, before any I/O.
     fn decide(&self, parts: &http::request::Parts) -> Decision {
-        if !self.policy.should_cache_method(&parts.method)
-            || (self.policy.respect_cache_control() && cache_control_disallows(&parts.headers))
-            || parts.extensions.get::<BypassCache>().is_some()
-        {
-            return Decision::Bypass;
+        if !self.policy.should_cache_method(&parts.method) {
+            return Decision::Bypass(BypassReason::METHOD);
+        }
+        if self.policy.respect_cache_control() && cache_control_disallows(&parts.headers) {
+            return Decision::Bypass(BypassReason::REQUEST_CACHE_CONTROL);
+        }
+        if let Some(bypass) = parts.extensions.get::<BypassCache>() {
+            return Decision::Bypass(bypass.reason());
         }
         match self.key_policy.decide(parts) {
             CacheDecision::Shared { key } => {
-                let cookie_bypass = parts.headers.contains_key(http::header::COOKIE)
-                    && matches!(self.policy.cookie_policy(), CookiePolicy::Bypass);
-                // A shared key must never address a scoped entry.
-                if cookie_bypass || key.starts_with(SCOPED_KEY_PREFIX) {
-                    Decision::Bypass
+                if parts.headers.contains_key(http::header::COOKIE)
+                    && matches!(self.policy.cookie_policy(), CookiePolicy::Bypass)
+                {
+                    Decision::Bypass(BypassReason::COOKIE)
+                } else if key.starts_with(SCOPED_KEY_PREFIX) {
+                    // A shared key must never address a scoped entry.
+                    Decision::Bypass(BypassReason::RESERVED_KEY)
                 } else {
                     Decision::Shared(key)
                 }
             }
             CacheDecision::Scoped(key) => Decision::Scoped(key),
-            CacheDecision::Bypass(_) => Decision::Bypass,
+            CacheDecision::Bypass(reason) => Decision::Bypass(reason),
         }
     }
 }
@@ -1047,7 +1073,7 @@ enum Decision {
     Shared(String),
     /// Needs a version read before it has a storage key.
     Scoped(ScopedKey),
-    Bypass,
+    Bypass(BypassReason),
 }
 
 type StampedeLocks = Arc<DashMap<String, Arc<Mutex<()>>>>;
@@ -1086,6 +1112,11 @@ struct Pipeline<B> {
     /// The scoped key and the versions its storage key was derived from;
     /// checked before storing.
     fill: Option<ScopedFill>,
+    /// Why the request does not use the cache, if it does not.
+    bypass_reason: Option<BypassReason>,
+    /// When a request waiting for another's fill gives up and calls the
+    /// inner service itself.
+    coalesce_until: Option<tokio::time::Instant>,
 }
 
 struct ScopedFill {
@@ -1134,12 +1165,24 @@ where
         req: &Request<ReqBody>,
         decision: Decision,
     ) -> Self {
-        let (key, pending_scoped) = match decision {
-            Decision::Shared(key) => (Some(key), None),
-            Decision::Scoped(key) => (None, Some(key)),
-            Decision::Bypass => (None, None),
+        let (key, pending_scoped, bypass_reason) = match decision {
+            Decision::Shared(key) => (Some(key), None, None),
+            Decision::Scoped(key) => (None, Some(key), None),
+            Decision::Bypass(reason) => (None, None, Some(reason)),
         };
         let scoped_request = pending_scoped.is_some();
+        let coalesce_limit = service
+            .coalesce_timeout
+            .or(scoped_request.then_some(DEFAULT_SCOPED_COALESCE_TIMEOUT))
+            .map(|limit| tokio::time::Instant::now() + limit);
+        let coalesce_deadline = req
+            .extensions()
+            .get::<CoalesceDeadline>()
+            .map(|deadline| tokio::time::Instant::from_std(deadline.0));
+        let coalesce_until = match (coalesce_limit, coalesce_deadline) {
+            (Some(limit), Some(deadline)) => Some(limit.min(deadline)),
+            (limit, deadline) => limit.or(deadline),
+        };
         let headers = req.headers();
         let is_head = req.method() == Method::HEAD;
         let has_cookie = headers.contains_key(http::header::COOKIE);
@@ -1200,6 +1243,8 @@ where
             scoped_request,
             pending_scoped,
             fill: None,
+            bypass_reason,
+            coalesce_until,
         }
     }
 
@@ -1221,13 +1266,23 @@ where
 
         if let Some(scoped_key) = self.pending_scoped.take() {
             if let Err(reason) = self.resolve_scoped(scoped_key).await {
-                #[cfg(feature = "metrics")]
-                counter!("tower_http_cache.scoped.bypass", "reason" => reason.as_str())
-                    .increment(1);
                 #[cfg(feature = "tracing")]
                 tracing::debug!(reason = reason.as_str(), "scoped_bypass");
+                self.bypass_reason = Some(reason);
                 req.extensions_mut().insert(CacheBypassed::new(reason));
             }
+        }
+
+        #[cfg(feature = "metrics")]
+        {
+            let (outcome, reason) = match (self.bypass_reason, self.key.is_some()) {
+                (Some(reason), _) => ("bypass", reason.as_str()),
+                (None, true) if self.scoped_request => ("scoped", "current"),
+                (None, true) => ("shared", "key"),
+                (None, false) => ("bypass", BypassReason::NOT_CACHEABLE.as_str()),
+            };
+            counter!("tower_http_cache.decision", "outcome" => outcome, "reason" => reason)
+                .increment(1);
         }
 
         #[cfg(feature = "serde")]
@@ -1259,18 +1314,36 @@ where
         let Some(runtime) = self.scoped.clone() else {
             return Err(BypassReason::NO_VERSION_PROVIDER);
         };
+        #[cfg(feature = "metrics")]
+        let started = std::time::Instant::now();
         let read = tokio::time::timeout(
             runtime.timeout,
             runtime.provider.read_dyn(key.group(), key.scope_ids()),
         )
         .await;
+        #[cfg(feature = "metrics")]
+        histogram!("tower_http_cache.version_provider.read_seconds")
+            .record(started.elapsed().as_secs_f64());
         let snapshot = match read {
-            Err(_elapsed) => return Err(BypassReason::VERSION_TIMEOUT),
-            Ok(Err(_)) => return Err(BypassReason::VERSION_ERROR),
-            Ok(Ok(VersionRead::Unverified(_))) => return Err(BypassReason::VERSION_UNVERIFIED),
+            Err(_elapsed) => {
+                record_provider_error("read", "timeout");
+                return Err(BypassReason::VERSION_TIMEOUT);
+            }
+            Ok(Err(_)) => {
+                record_provider_error("read", "error");
+                return Err(BypassReason::VERSION_ERROR);
+            }
+            Ok(Ok(VersionRead::Unverified(reason))) => {
+                #[cfg(feature = "metrics")]
+                counter!("tower_http_cache.version_provider.unverified", "reason" => reason)
+                    .increment(1);
+                let _ = reason;
+                return Err(BypassReason::VERSION_UNVERIFIED);
+            }
             Ok(Ok(VersionRead::Current(snapshot))) => snapshot,
         };
         if !snapshot.covers(&key) {
+            record_provider_error("read", "incomplete_snapshot");
             return Err(BypassReason::VERSION_ERROR);
         }
         self.key = Some(scoped_storage_key(&runtime.namespace, &key, &snapshot));
@@ -1438,7 +1511,16 @@ where
                     return Lookup::Hit(self.serve_hit(key, entry, HitKind::StaleServed));
                 }
 
-                let secondary_guard = lock.lock_owned().await;
+                let waited = match self.coalesce_until {
+                    Some(until) => tokio::time::timeout_at(until, lock.lock_owned()).await.ok(),
+                    None => Some(lock.lock_owned().await),
+                };
+                let Some(secondary_guard) = waited else {
+                    // The fill is taking too long: fetch independently.
+                    #[cfg(feature = "metrics")]
+                    counter!("tower_http_cache.coalesce_timeout").increment(1);
+                    return Lookup::Miss(None);
+                };
                 drop(secondary_guard);
 
                 if let Ok(Some(hit)) = self.backend.get(key).await {
@@ -1702,13 +1784,24 @@ where
         let Some(runtime) = &self.scoped else {
             return false;
         };
+        #[cfg(feature = "metrics")]
+        let started = std::time::Instant::now();
         let check =
             tokio::time::timeout(runtime.timeout, runtime.provider.is_current_dyn(snapshot)).await;
+        #[cfg(feature = "metrics")]
+        histogram!("tower_http_cache.version_provider.check_seconds")
+            .record(started.elapsed().as_secs_f64());
         let reason = match check {
             Ok(Ok(true)) => return true,
             Ok(Ok(false)) => "superseded",
-            Ok(Err(_)) => "version_error",
-            Err(_elapsed) => "version_timeout",
+            Ok(Err(_)) => {
+                record_provider_error("check", "error");
+                "version_error"
+            }
+            Err(_elapsed) => {
+                record_provider_error("check", "timeout");
+                "version_timeout"
+            }
         };
         #[cfg(feature = "metrics")]
         counter!("tower_http_cache.scoped.fill_discarded", "reason" => reason).increment(1);
@@ -1926,6 +2019,13 @@ enum HitState {
     Fresh(CacheEntry),
     Stale(CacheEntry),
     Expired,
+}
+
+/// Counts a failed version-provider call by operation and kind.
+#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+fn record_provider_error(op: &'static str, kind: &'static str) {
+    #[cfg(feature = "metrics")]
+    counter!("tower_http_cache.version_provider.error", "op" => op, "kind" => kind).increment(1);
 }
 
 /// A cache key as logs may show it: scoped keys are cut to the first eight

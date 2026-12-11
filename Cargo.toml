@@ -145,6 +145,14 @@ name = "scoped_redis"
 required-features = ["redis-backend", "in-memory"]
 
 [[test]]
+name = "scoped_metrics"
+required-features = ["in-memory", "metrics", "conformance"]
+
+[[test]]
+name = "coalescing"
+required-features = ["in-memory"]
+
+[[test]]
 name = "redis_example"
 required-features = ["redis-backend"]
 
@@ -183,3 +191,8 @@ name = "cache_benchmarks"
 harness = false
 # `bench_codec_and_compression` uses the codec, which lives behind `serde`.
 required-features = ["in-memory", "serde"]
+
+[[bench]]
+name = "scoped_latency"
+harness = false
+required-features = ["in-memory", "conformance"]
