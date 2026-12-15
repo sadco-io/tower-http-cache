@@ -160,6 +160,13 @@ async fn an_advance_reaches_replicas_sharing_only_redis() -> TestResult {
     let Some(manager) = connect().await? else {
         return Ok(());
     };
+    for coalesce in [true, false] {
+        check_shared_redis(manager.clone(), coalesce).await?;
+    }
+    Ok(())
+}
+
+async fn check_shared_redis(manager: ConnectionManager, coalesce: bool) -> TestResult {
     let namespace = unique_namespace("thc_scoped_redis");
     let redis = RedisBackend::new(manager.clone()).with_namespace(&namespace);
     let provider = LocalVersionProvider::new();
@@ -168,7 +175,7 @@ async fn an_advance_reaches_replicas_sharing_only_redis() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let replica = || {
         CacheLayer::builder(redis.clone())
-            .local_miss_coalescing(false)
+            .local_miss_coalescing(coalesce)
             .ttl(Duration::from_secs(60))
             .scoped(policy, provider.clone())
             .build()

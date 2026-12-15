@@ -378,3 +378,26 @@ async fn rejected_failed_and_retried_fills_remain_independent() {
     assert_eq!(body(&mut svc, request()).await, "#5");
     assert_eq!(backend.counts(), (6, 2));
 }
+
+#[tokio::test]
+async fn disabled_followers_fetch_independently_in_the_refresh_window() {
+    let backend = Counting::default();
+    let state = SlowFirstCall::default();
+    let mut svc = builder(&backend, false)
+        .refresh_before(Duration::from_secs(120))
+        .local_miss_coalescing(false)
+        .build()
+        .layer(origin(state.clone()));
+    // Seed a hit whose 60 s lifetime falls inside the refresh window.
+    *state.held.lock().unwrap() = true;
+    assert_eq!(body(&mut svc, request()).await, "#1");
+    *state.held.lock().unwrap() = false;
+    let first = start_held_fill(&svc, &state, request()).await;
+    assert_eq!(
+        body(&mut svc, request()).now_or_never().as_deref(),
+        Some("#3")
+    );
+    state.release.notify_one();
+    assert_eq!(first.await.unwrap(), "#2");
+    assert_eq!(backend.counts(), (3, 3));
+}
