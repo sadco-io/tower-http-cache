@@ -163,6 +163,10 @@ name = "wire_compat"
 required-features = ["serde"]
 
 [[example]]
+name = "application_admission"
+required-features = ["in-memory"]
+
+[[example]]
 name = "axum_admin"
 required-features = ["in-memory", "admin-api"]
 
