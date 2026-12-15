@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-15
+
 ### Added
 
-- `CacheLayerBuilder::local_miss_coalescing(false)` lets applications coordinate shared and scoped misses while retaining fresh hits, admission and version checks. Local coalescing remains enabled by default. The option is not available in 0.9.0.
+- `CacheLayerBuilder::local_miss_coalescing(false)` lets applications coordinate shared and scoped misses while retaining fresh hits, admission and version checks. Local coalescing remains enabled by default. When disabled, concurrent misses fetch independently and ignore `coalesce_timeout` and `CoalesceDeadline`.
+- The `application_admission` Tower example shows how to hold a permit through body collection and storage, recheck the cache after publication and release ownership on cancellation.
 
 ## [0.9.0] - 2026-12-10
 
@@ -1032,7 +1035,8 @@ All v0.3.0 features are opt-in and backward compatible:
 - Benchmark suite with Criterion
 - Examples for Axum and Redis integration
 
-[Unreleased]: https://github.com/sadco-io/tower-http-cache/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/sadco-io/tower-http-cache/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/sadco-io/tower-http-cache/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/sadco-io/tower-http-cache/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/sadco-io/tower-http-cache/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/sadco-io/tower-http-cache/compare/v0.7.0...v0.8.0
