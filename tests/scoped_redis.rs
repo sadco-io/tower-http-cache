@@ -168,6 +168,7 @@ async fn an_advance_reaches_replicas_sharing_only_redis() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let replica = || {
         CacheLayer::builder(redis.clone())
+            .local_miss_coalescing(false)
             .ttl(Duration::from_secs(60))
             .scoped(policy, provider.clone())
             .build()
