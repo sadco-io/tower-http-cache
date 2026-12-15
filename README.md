@@ -31,13 +31,13 @@ Tower middleware for HTTP response caching with pluggable storage backends (in-m
 
 ```toml
 [dependencies]
-tower-http-cache = "0.9"
+tower-http-cache = "0.10"
 
 # Enable Redis support if required
-tower-http-cache = { version = "0.9", features = ["redis-backend"] }
+tower-http-cache = { version = "0.10", features = ["redis-backend"] }
 
 # With framework-agnostic admin API support
-tower-http-cache = { version = "0.9", features = ["admin-api"] }
+tower-http-cache = { version = "0.10", features = ["admin-api"] }
 ```
 
 ---
@@ -381,7 +381,7 @@ Enable framework-agnostic cache introspection and management handlers (no Axum d
 
 When `AdminConfig::enabled` is `false`, **do not mount the admin routes (including `handle_health`) at all**, and map `AdminError::Disabled` to a bare `404` response so disabled endpoints are not advertised. Include a `WWW-Authenticate: Bearer` header on `401` responses (RFC 9110).
 
-The Axum wiring snippet below requires these dependencies alongside `tower-http-cache = { version = "0.9", features = ["admin-api"] }`:
+The Axum wiring snippet below requires these dependencies alongside `tower-http-cache = { version = "0.10", features = ["admin-api"] }`:
 
 ```toml
 [dependencies]
@@ -669,6 +669,12 @@ cargo run --example v0_3_features --features admin-api
 | `conformance` | `conformance::check_provider` and `FaultInjector`, for testing `VersionProvider` implementations and the applications that use them | ✗ |
 
 ---
+
+## Upgrading from 0.9.x to 0.10.0
+
+Update the dependency to `0.10`. Existing configurations keep local miss
+coalescing. To coordinate fills across replicas in your application, see
+[Application-owned admission](#application-owned-admission).
 
 ## Upgrading from 0.8.x to 0.9.0
 

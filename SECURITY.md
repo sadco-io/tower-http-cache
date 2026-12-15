@@ -4,8 +4,8 @@
 
 | Version | Supported | Notes |
 |---------|-----------|-------|
-| `0.9.x` | Yes | Current release line. Before 1.0, only the latest minor release line receives security fixes. |
-| `< 0.9` | No | Upgrade to `0.9.x`. |
+| `0.10.x` | Yes | Current release line. Before 1.0, only the latest minor release line receives security fixes. |
+| `< 0.10` | No | Upgrade to `0.10.x`. |
 
 ## Scope
 
