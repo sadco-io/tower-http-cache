@@ -365,7 +365,8 @@ impl CacheBypassed {
 ///
 /// It tightens, never loosens, the layer's
 /// [`coalesce_timeout`](crate::layer::CacheLayerBuilder::coalesce_timeout).
-/// Set it from middleware that knows the request's deadline.
+/// Set it from middleware that knows the request's deadline. Ignored when
+/// [`local_miss_coalescing`](crate::layer::CacheLayerBuilder::local_miss_coalescing) is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoalesceDeadline(pub std::time::Instant);
 

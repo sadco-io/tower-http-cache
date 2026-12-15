@@ -29,7 +29,7 @@ runs a `Pipeline` of stages:
    `Unverified`, the request bypasses and carries `CacheBypassed`.
 3. **Chunk-cache hit.** Range requests are served from `ChunkCache` when it
    holds a usable entry.
-4. **Lookup.** Backend `get`, freshness classification, single-flight
+4. **Lookup.** Backend `get`, freshness classification, optional single-flight
    (`StampedeGuard`), stale-while-revalidate, and the double-checked read after
    the lock is taken. A hit is usable only if the `Vary` digest, the shared
    credential rules and `Accept-Encoding` all match.
@@ -39,28 +39,33 @@ runs a `Pipeline` of stages:
    - Shared responses use `should_store_response` and `ttl_for`.
    - Scoped responses use the fixed scoped rules and `ResponseAdmission`, then
      `VersionProvider::is_current` on the snapshot from stage 2. A superseded
-     fill is discarded.
+     fill skips storage. Its caller still receives the origin response.
 7. **Store.** Populate the chunk cache, prepare the payload (compression, the
    header allowlist, the `Vary` digest), attach tags (shared only), call
    backend `set`, and record refresh metadata (shared only).
 
 ## Stampede Protection
-- Waiters are bounded by `coalesce_timeout` (scoped requests: 5 s by default)
-  and by a `CoalesceDeadline` request extension. A waiter past its bound calls
-  the inner service itself.
-- Use per-key async mutex or coalescing future stored in backend guard map.
-- On miss, first caller populates; others await result or serve stale depending on policy.
-- Guard storage maintained via `dashmap` keyed by cache key to avoid global lock.
-- The lookup in step 3 and the lock acquisition are not atomic, so both paths
-  re-read the key once they hold or have waited on the lock: the holder may
-  have been populated by a caller that finished inside that window.
+By default, clones of one layer share a `DashMap` of per-key async mutexes.
+The first caller fills the entry. Followers can serve a usable stale entry
+or wait. The lookup in step 4 and lock acquisition are separate, so both
+the owner and waiting followers recheck storage before fetching.
+`coalesce_timeout` bounds the wait (shared defaults to unbounded, scoped to
+5 s). A request's `CoalesceDeadline` can shorten it. On timeout the follower
+fetches independently.
+
+With `local_miss_coalescing(false)` the layer allocates no lock map, computes
+no wait deadline and emits no coalescing timeout. After freshness classification,
+only a usable fresh hit short-circuits. Other requests proceed directly to
+fetch, including those in either refresh window. Admission and storage in
+steps 6 and 7 are unchanged. The scoped check and backend write are separate
+operations. A concurrent advance can leave a write under the old versioned
+key. Readers using the new snapshot look up a different key.
 
 ## Backends
 ### In-Memory
 - Powered by Moka TinyLFU cache.
 - TTL enforced per entry; size bound via capacity.
 - Stores serialized bytes; optional compression.
-- Stampede guard stored alongside (e.g., separate `DashMap`).
 
 ### Redis
 - Uses `redis::aio::ConnectionManager`, which is `Clone` and internally multiplexed; the backend holds it directly rather than behind a mutex.

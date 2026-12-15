@@ -540,7 +540,8 @@ let cache_layer = CacheLayer::builder(backend)
 | `key_policy` | decide per request, from method, URI, headers and extensions, whether to use the cache and under which key |
 | `scoped` / `version_timeout` / `scoped_namespace` | enable version-checked scoped keys with a `VersionProvider` |
 | `response_admission` | replace the eligibility rule for storing scoped responses (default: requires `CacheEligible`) |
-| `coalesce_timeout` | bound how long a request waits for another request's fill of the same key (scoped requests: 5 s by default) |
+| `local_miss_coalescing` | coordinate misses per key across clones of a layer (default `true`) |
+| `coalesce_timeout` | when local coordination is enabled, bound how long a request waits for another request's fill of the same key (scoped requests: 5 s by default) |
 | `tag_policy` | configure cache tags and invalidation groups |
 | `multi_tier` | enable multi-tier caching with L1/L2 backends |
 | `ml_logging` | enable ML-ready structured logging |
@@ -550,6 +551,31 @@ let cache_layer = CacheLayer::builder(backend)
 | `method_predicate` / `statuses` | customize cacheable methods and status codes |
 
 For the full API surface, see the generated docs: `cargo doc --open`.
+
+### Application-owned admission
+
+If your application already coordinates fills across replicas, use
+`.local_miss_coalescing(false)` on the builder. Shared and scoped requests
+still check the cache and reuse fresh hits. Concurrent cold misses fetch
+independently. So do requests inside the stale-while-revalidate or
+refresh-before window, since there is no local follower to serve stale.
+The layer ignores both `coalesce_timeout` and the `CoalesceDeadline`
+extension. Background auto-refresh remains a separate setting.
+
+Admission and scoped version checks still apply. Fills in the same generation
+can overwrite each other. A failed version check prevents storage while the
+caller still receives the origin response. If a dependency advances during
+the write, the write targets the old generation and a lookup using the new
+generation cannot reuse it.
+
+Run [the Tower example](examples/application_admission.rs) with
+`cargo run --example application_admission`. An application permit wraps the
+whole cache call, including body collection and storage. A follower acquires
+the permit and checks the cache again, even if the previous owner was
+cancelled. This simple approach also serializes hits for the protected key.
+The example simulates two replicas in one process. Distributed leases,
+durable version storage, invalidation and workload policy belong to the
+application.
 
 ---
 

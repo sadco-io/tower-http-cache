@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `CacheLayerBuilder::local_miss_coalescing(false)` lets applications coordinate shared and scoped misses while retaining fresh hits, admission and version checks. Local coalescing remains enabled by default. The option is not available in 0.9.0.
+
 ## [0.9.0] - 2026-12-10
 
 ### Security

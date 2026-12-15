@@ -127,7 +127,7 @@ pub struct CacheLayer<B> {
     backend: B,
     policy: CachePolicy,
     key_policy: Arc<dyn KeyPolicy>,
-    locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
+    locks: Option<StampedeLocks>,
     refresh_manager: Option<Arc<RefreshManager>>,
     refresh_shutdown: Option<Arc<RefreshShutdownGuard>>,
     chunk_cache: Option<Arc<ChunkCache>>,
@@ -260,6 +260,7 @@ pub struct CacheLayerBuilder<B> {
     response_admission: Option<Arc<dyn ResponseAdmission>>,
     scoped_namespace: String,
     version_timeout: Duration,
+    local_miss_coalescing: bool,
     coalesce_timeout: Option<Duration>,
     #[cfg(feature = "admin-api")]
     stats: Option<Arc<GlobalStats>>,
@@ -279,6 +280,7 @@ where
             response_admission: None,
             scoped_namespace: String::new(),
             version_timeout: DEFAULT_VERSION_TIMEOUT,
+            local_miss_coalescing: true,
             coalesce_timeout: None,
             #[cfg(feature = "admin-api")]
             stats: None,
@@ -404,11 +406,28 @@ where
         self
     }
 
+    /// Coordinates shared and scoped misses per key across clones of this
+    /// layer (enabled by default). Disable when the application owns admission.
+    ///
+    /// With this off, fresh hits still short-circuit. Concurrent cold misses
+    /// and requests in the stale or refresh-before window fetch independently.
+    /// There is no local waiter to serve stale. Background auto-refresh is
+    /// configured separately. Both [`Self::coalesce_timeout`] and
+    /// [`CoalesceDeadline`] are ignored regardless of configuration order.
+    ///
+    /// Admission and scoped version checks still guard storage. Concurrent
+    /// fills for the same generation can overwrite each other. Skipping a
+    /// write does not suppress delivery of the response to its caller.
+    pub fn local_miss_coalescing(mut self, enabled: bool) -> Self {
+        self.local_miss_coalescing = enabled;
+        self
+    }
+
     /// Bounds how long a request waits for another request's in-flight fill
     /// of the same key before calling the inner service itself. Without it,
     /// shared requests wait as long as the fill takes and scoped requests wait
     /// at most 5 s. A [`CoalesceDeadline`] request extension can shorten the
-    /// wait per request.
+    /// wait per request. Ignored when [`Self::local_miss_coalescing`] is off.
     pub fn coalesce_timeout(mut self, timeout: Duration) -> Self {
         self.coalesce_timeout = Some(timeout);
         self
@@ -529,7 +548,7 @@ where
             backend: self.backend,
             policy: self.policy,
             key_policy: self.key_policy,
-            locks: Arc::new(DashMap::new()),
+            locks: self.local_miss_coalescing.then(StampedeLocks::default),
             refresh_manager,
             refresh_shutdown,
             chunk_cache,
@@ -800,7 +819,7 @@ pub struct CacheService<S, B> {
     backend: B,
     policy: CachePolicy,
     key_policy: Arc<dyn KeyPolicy>,
-    locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
+    locks: Option<StampedeLocks>,
     refresh_manager: Option<Arc<RefreshManager>>,
     #[allow(dead_code)]
     refresh_shutdown: Option<Arc<RefreshShutdownGuard>>,
@@ -1083,7 +1102,7 @@ type StampedeLocks = Arc<DashMap<String, Arc<Mutex<()>>>>;
 struct Pipeline<B> {
     backend: B,
     policy: CachePolicy,
-    locks: StampedeLocks,
+    locks: Option<StampedeLocks>,
     refresh_manager: Option<Arc<RefreshManager>>,
     chunk_cache: Option<Arc<ChunkCache>>,
     #[cfg(feature = "admin-api")]
@@ -1171,18 +1190,20 @@ where
             Decision::Bypass(reason) => (None, None, Some(reason)),
         };
         let scoped_request = pending_scoped.is_some();
-        let coalesce_limit = service
-            .coalesce_timeout
-            .or(scoped_request.then_some(DEFAULT_SCOPED_COALESCE_TIMEOUT))
-            .map(|limit| tokio::time::Instant::now() + limit);
-        let coalesce_deadline = req
-            .extensions()
-            .get::<CoalesceDeadline>()
-            .map(|deadline| tokio::time::Instant::from_std(deadline.0));
-        let coalesce_until = match (coalesce_limit, coalesce_deadline) {
-            (Some(limit), Some(deadline)) => Some(limit.min(deadline)),
-            (limit, deadline) => limit.or(deadline),
-        };
+        let coalesce_until = service.locks.as_ref().and_then(|_| {
+            let coalesce_limit = service
+                .coalesce_timeout
+                .or(scoped_request.then_some(DEFAULT_SCOPED_COALESCE_TIMEOUT))
+                .map(|limit| tokio::time::Instant::now() + limit);
+            let coalesce_deadline = req
+                .extensions()
+                .get::<CoalesceDeadline>()
+                .map(|deadline| tokio::time::Instant::from_std(deadline.0));
+            match (coalesce_limit, coalesce_deadline) {
+                (Some(limit), Some(deadline)) => Some(limit.min(deadline)),
+                (limit, deadline) => limit.or(deadline),
+            }
+        });
         let headers = req.headers();
         let is_head = req.method() == Method::HEAD;
         let has_cookie = headers.contains_key(http::header::COOKIE);
@@ -1477,8 +1498,7 @@ where
         entry.into_response_with_options(self.accept_gzip, self.is_head)
     }
 
-    /// Looks the key up, coordinating concurrent misses through the
-    /// single-flight lock so only one request per key goes to the origin.
+    /// Looks the key up and optionally coordinates concurrent misses.
     async fn lookup(&self, key: &str, request_headers: &HeaderMap) -> Lookup {
         let stale_window = self.policy.stale_while_revalidate();
         let refresh_before = self.policy.refresh_before();
@@ -1501,8 +1521,12 @@ where
             }
         }
 
+        let Some(locks) = &self.locks else {
+            return Lookup::Miss(None);
+        };
+
         let mut primary_guard: Option<StampedeGuard> = None;
-        match StampedeGuard::acquire_handle(self.locks.clone(), key.to_owned()).await {
+        match StampedeGuard::acquire_handle(locks.clone(), key.to_owned()).await {
             StampedeHandle::Primary(guard) => {
                 primary_guard = Some(guard);
             }
@@ -1540,7 +1564,7 @@ where
                 }
 
                 if let StampedeHandle::Primary(guard) =
-                    StampedeGuard::acquire_handle(self.locks.clone(), key.to_owned()).await
+                    StampedeGuard::acquire_handle(locks.clone(), key.to_owned()).await
                 {
                     primary_guard = Some(guard);
                 }
@@ -2608,6 +2632,15 @@ mod tests {
     use bytes::Bytes;
     use http::{HeaderValue, StatusCode, Version};
     use tokio::task::yield_now;
+
+    #[test]
+    fn disabled_coalescing_has_no_lock_registry() {
+        let layer = CacheLayer::builder(InMemoryBackend::new(10))
+            .local_miss_coalescing(false)
+            .build();
+        assert!(layer.locks.is_none());
+        assert!(layer.layer(()).locks.is_none());
+    }
 
     fn mock_entry() -> CacheEntry {
         CacheEntry::new(
