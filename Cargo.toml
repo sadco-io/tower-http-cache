@@ -80,7 +80,7 @@ redis = { version = "1.8.2", features = ["aio", "tokio-comp", "connection-manage
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 # No-op recorder for the `metrics` bench in cache_benchmarks.rs.
-metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
 # `tests/wire_compat.rs` exercises `CacheEntry`'s derived serde impls under a
 # non-self-describing format directly, without going through the codec.
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
