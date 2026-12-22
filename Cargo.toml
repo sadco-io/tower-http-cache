@@ -42,7 +42,7 @@ serde = { version = "1.0.230", features = ["derive"], optional = true }
 serde_json = { version = "1.0.157", optional = true }
 moka = { version = "0.12.16", optional = true, features = ["future"] }
 redis = { version = "1.8.2", features = ["aio", "tokio-comp", "connection-manager"], optional = true }
-metrics = { version = "0.24.6", optional = true }
+metrics = { version = "0.25.1", optional = true }
 thiserror = "2.0.21"
 dashmap = "6.2"
 # Wire format for cached entries. `default-features = false` is required: the
